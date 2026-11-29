@@ -13,7 +13,7 @@ Current version indicated by LITEVER below.
 <head>
 	<script id="init-config">
 	/* split: src/config/init-config.js */
-	const LITEVER = 361;
+	const LITEVER = 362;
 	const urlParams = new URLSearchParams(window.location.search);
 	var localflag = urlParams.get('local'); //this will be replaced automatically in embedded kcpp
 	const STORAGE_PREFIX = (localflag?"e_":"")+"kaihordewebui_";
@@ -31005,29 +31005,20 @@ Current version indicated by LITEVER below.
 			let boxtextstash = document.getElementById("input_text").value;
 			document.getElementById("input_text").value = "";
 			let temp = gametext_arr[gametext_arr.length-1];
-			redo_prev_text = [];
-			let erased_last = false;
-			if(!retry_preserve_last)
+			let erased_last = !retry_preserve_last;
+			let history = retry_prev_text;
+			if(erased_last)
 			{
-				gametext_arr.pop();
-				erased_last = true;
+				// The existing abort handler pops this reply back onto the story.
+				history.push(gametext_arr.pop());
+				retry_in_progress = true;
+				retry_preserve_last = true;
 			}
-			retry_preserve_last = false;
-			let last_retry_stack_temp = retry_prev_text;
-			last_retry_stack_temp.push(temp);
-			if(last_retry_stack_temp.length > 3) //undo limit for retries
-			{
-				last_retry_stack_temp.shift();
-			}
-			let restore_retry_history = ()=>{
+			prepare_submit_generation(()=>{
+				if(!erased_last) history.push(temp);
 				retry_in_progress = erased_last;
-				retry_prev_text = last_retry_stack_temp;
-			};
-			// Keep abort working while web search is pending, then restore the
-			// history again after submit_generation clears the global stacks.
-			restore_retry_history();
-			prepare_submit_generation(restore_retry_history);
-			redo_arr = [];
+				retry_prev_text = history.slice(-3);
+			});
 			document.getElementById("input_text").value = boxtextstash;
 		}
 	}
