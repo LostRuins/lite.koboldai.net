@@ -4520,6 +4520,11 @@ Current version indicated by LITEVER below.
 	var last_response_obj = null;
 	var last_response_streamlog = "";
 	var lastcheckgenkey = ""; //for checking polled-streaming unique id when generating in kcpp
+	var context_management_active_generation = null;
+	var context_management_generation_epoch = 0;
+	var context_management_session_transition_in_progress = false;
+	var context_management_active_tool_calls = 0;
+	var context_management_compaction_operation_active = false;
 	var kai_poll_recoverykey = ""; //for recovering a lost polled streaming in case of disconnect.
 	var globalabortcontroller = null;
 	var passed_ai_warning_local = false;
@@ -4634,6 +4639,10 @@ Current version indicated by LITEVER below.
 		inject_randomness_seed: 999,
 		request_logprobs: false,
 		persist_session: true,
+		context_management_enabled: false, //opt-in automatic context compaction and session rollover
+		context_management_normal_threshold: 60,
+		context_management_critical_threshold: 80,
+		context_management_reserve_percent: 20,
 		tts_mode: 0, //0 is off
 		xtts_voice: "female_calm",
 		kcpp_tts_voice: "kobo",
@@ -4710,6 +4719,12 @@ Current version indicated by LITEVER below.
 		custom_tools_AI_enabled: false,
 		corsproxy_mcp: false,
 		kcpp_mcp_bridge: true,
+		mcp_tool_catalog_enabled: true, //persist and reuse MCP tool schemas independently of chat history
+		mcp_tool_catalog_discover_missing: true, //targeted discovery is allowed only when a required tool is absent from cache
+		mcp_tool_catalog_max_exposed_tools: 32, //maximum cached tool schemas exposed to one generation
+		mcp_tool_catalog_max_schema_chars: 40000, //combined serialized schema character budget per generation
+		mcp_tool_catalog_task_text_chars: 12000, //recent prompt characters considered for tool relevance matching
+		mcp_tool_catalog_max_discovery_pages: 100, //tools/list pagination safety limit per provider
 		cached_mcp_tools: {}, //key is url, value is tools array
 		disabled_mcp_tools: [], //maintain a list of unwanted tools that was deselected
 		max_display_chars: 0, //unlimited. otherwise, char limit for rendering
@@ -7477,9 +7492,1088 @@ Current version indicated by LITEVER below.
 		}
 		return proxy_part + url;
 	}
+/* split: src/session/context-management.js */
+/*
+ * Automatic Context Management adapter for KoboldAI Lite.
+ *
+ * The KoboldCpp runtime owns token accounting, policy, and compaction.
+ * Lite owns the complete session snapshot, browser archive, settings, and
+ * safe UI rollover. This adapter has no knowledge of any particular external
+ * persistence server; IndexedDB is the default persistence provider.
+ */
+var context_management_session_id = null;
+var context_management_turn_continuation = false;
+var context_management_poll_in_progress = false;
+var context_management_maintenance_in_progress = false;
+var context_management_pending = false;
+var context_management_resume_required = false;
+var context_management_pending_user_request = "";
+var context_management_pending_timer = null;
+var context_management_required_timer = null;
+var context_management_startup_recovery_running = false;
+var context_management_last_status = null;
+var context_management_supported = false;
+var context_management_capabilities = null;
+var context_management_resume_prompt_key_prefix = "context_management_resume_";
+var context_management_pending_request_key_prefix = "context_management_user_request_";
+var context_management_continuity_cache = null;
+var context_management_continuity_session_id = "";
+var context_management_continuity_write = Promise.resolve();
+var context_management_continuity_failure = null;
+var context_management_active_task_id = "";
+var context_management_last_request_capture = { task_id: "", text: "", at: 0, response_seen: false };
+
+function context_management_continuity_key(sessionId) {
+	return "context_continuity_ledger_" + String(sessionId || context_management_get_session_id());
+}
+
+function context_management_new_continuity_id(prefix) {
+	let randomPart = "";
+	try { randomPart = window.crypto && typeof window.crypto.randomUUID === "function" ? window.crypto.randomUUID().replace(/-/g, "") : ""; } catch (e) {}
+	if (!randomPart) randomPart = Date.now().toString(36) + Math.random().toString(36).slice(2);
+	return String(prefix || "id") + "_" + randomPart;
+}
+
+async function context_management_load_continuity_ledger(sessionId) {
+	const sid = String(sessionId || context_management_get_session_id());
+	if (context_management_continuity_cache && context_management_continuity_session_id === sid) return context_management_continuity_cache;
+	const key = context_management_continuity_key(sid);
+	let serialized = null;
+	try { serialized = await indexeddb_load(key, null); }
+	catch (error) {
+		// IndexedDB is authoritative. Do not treat a read failure as an empty
+		// ledger and accidentally overwrite recoverable task history.
+		throw new Error("Could not read the continuity ledger from IndexedDB; refusing to continue: " + error.message);
+	}
+	if (!serialized) {
+		try { serialized = sessionStorage.getItem(key); } catch (e) {}
+	}
+	let ledger = null;
+	if (typeof serialized === "string" && serialized) {
+		try { ledger = JSON.parse(serialized); }
+		catch (error) { throw new Error("Continuity ledger is corrupt; original conversation archive remains available."); }
+	}
+	if (!ledger) {
+		ledger = { schema_version: 1, conversation_id: sid, revision: 0, active_task_id: "", tasks: [], topics: [] };
+	}
+	if (ledger.schema_version !== 1 || !Array.isArray(ledger.tasks)) throw new Error("Unsupported or invalid continuity ledger schema; refusing to overwrite it.");
+	if (!ledger.conversation_id) ledger.conversation_id = sid;
+	context_management_continuity_cache = ledger;
+	context_management_continuity_session_id = sid;
+	context_management_active_task_id = String(ledger.active_task_id || context_management_active_task_id || "");
+	return ledger;
+}
+
+async function context_management_save_continuity_ledger(sessionId, ledger) {
+	const sid = String(sessionId || context_management_get_session_id());
+	ledger.revision = Number(ledger.revision || 0) + 1;
+	const serialized = JSON.stringify(ledger);
+	const key = context_management_continuity_key(sid);
+	await indexeddb_save(key, serialized, true);
+	const readback = await indexeddb_load(key, null);
+	if (readback !== serialized) throw new Error("Continuity ledger failed IndexedDB read-back verification.");
+	try { sessionStorage.setItem(key, serialized); } catch (e) {}
+	context_management_continuity_cache = ledger;
+	context_management_continuity_session_id = sid;
+	return ledger;
+}
+
+function context_management_queue_continuity_update(sessionId, updater) {
+	const sid = String(sessionId || context_management_get_session_id());
+	if (context_management_continuity_failure) return Promise.reject(context_management_continuity_failure);
+	const operation = context_management_continuity_write.then(async () => {
+		const ledger = await context_management_load_continuity_ledger(sid);
+		await updater(ledger);
+		await context_management_save_continuity_ledger(sid, ledger);
+	});
+	context_management_continuity_write = operation.catch(error => {
+		// A failed write makes the task ledger untrustworthy for this page
+		// lifetime. Fail closed instead of allowing later events to hide it.
+		context_management_continuity_failure = error;
+		throw error;
+	});
+	return context_management_continuity_write;
+}
+
+function context_management_record_user_request(requestText) {
+	// Preserve the exact submitted text, including leading/trailing whitespace.
+	// Whitespace-only submissions are not tasks.
+	const request = String(requestText || "");
+	if (!request.trim()) return Promise.resolve(null);
+	const sid = context_management_get_session_id();
+	const existingId = context_management_active_task_id;
+	const cached = context_management_continuity_cache && context_management_continuity_session_id === sid
+		? context_management_continuity_cache.tasks.find(task => task.task_id === existingId) : null;
+	// Repeated prepare/dispatch wrappers may see the same explicit input before
+	// the first response arrives. Deduplicate only inside a short capture window;
+	// a later identical user request is a new independent task.
+	const nowMs = Date.now();
+	const recentCapture = context_management_last_request_capture;
+	if (recentCapture && recentCapture.text === request && recentCapture.task_id &&
+		!recentCapture.response_seen && (nowMs - recentCapture.at) < 10000) {
+		return Promise.resolve(recentCapture.task_id);
+	}
+	if (cached && cached.request && cached.request.content === request &&
+		(!cached.events || cached.events.length === 0) && (!cached.response || !cached.response.summary) &&
+		(Date.now() - Date.parse(cached.updated_at || cached.created_at || 0)) < 10000) return Promise.resolve(existingId);
+	const taskId = context_management_new_continuity_id("task");
+	context_management_active_task_id = taskId;
+	context_management_last_request_capture = { task_id: taskId, text: request, at: nowMs, response_seen: false };
+	const now = new Date().toISOString();
+	const task = {
+		task_id: taskId,
+		created_at: now,
+		updated_at: now,
+		task_state: "unassessed",
+		request: {
+			representation: "verbatim",
+			content: request,
+			archive_ref: "conversation:" + (cached && context_management_continuity_cache.conversation_id || sid) + ":task:" + taskId + ":request"
+		},
+		response: null,
+		events: [],
+		related_task_ids: []
+	};
+	return context_management_queue_continuity_update(sid, async ledger => {
+		if (!ledger.tasks.some(item => item.task_id === taskId)) ledger.tasks.push(task);
+		ledger.active_task_id = taskId;
+	}).then(() => taskId).catch(error => {
+		console.error("[ACM] Could not persist the user request in the continuity ledger:", error);
+		throw error;
+	});
+}
+
+function context_management_sanitize_continuity_value(value, keyName = "", depth = 0) {
+	if (depth > 24) return "[Nested content omitted from continuity ledger; preserved in original archive]";
+	if (typeof value === "string") {
+		if (/^data:(image|audio|video)\//i.test(value)) return "[Media payload omitted from continuity ledger; preserved in original archive]";
+		if (/base64|payload|binary/i.test(keyName) && value.length > 512) return "[Binary payload omitted from continuity ledger; preserved in original archive]";
+		return value;
+	}
+	if (Array.isArray(value)) return value.map(item => context_management_sanitize_continuity_value(item, keyName, depth + 1));
+	if (value && typeof value === "object") {
+		const output = {};
+		for (const [key, nested] of Object.entries(value)) output[key] = context_management_sanitize_continuity_value(nested, key, depth + 1);
+		return output;
+	}
+	return value;
+}
+
+function context_management_record_task_event(kind, content, metadata) {
+	const taskId = context_management_active_task_id;
+	if (!taskId) return Promise.resolve(false);
+	if (String(kind) === "assistant_response" || String(kind) === "tool_call" || String(kind) === "tool_result") {
+		if (context_management_last_request_capture && context_management_last_request_capture.task_id === taskId) context_management_last_request_capture.response_seen = true;
+	}
+	const sid = context_management_get_session_id();
+	let serializedContent = content;
+	if (typeof serializedContent === "string") {
+		// Tool result payloads are sometimes JSON strings; sanitize embedded
+		// media/base64 while retaining the textual result and identifiers.
+		try { serializedContent = JSON.stringify(context_management_sanitize_continuity_value(JSON.parse(serializedContent))); }
+		catch (e) { /* Keep ordinary assistant prose verbatim. */ }
+	} else {
+		try { serializedContent = JSON.stringify(context_management_sanitize_continuity_value(serializedContent)); }
+		catch (e) { serializedContent = String(serializedContent); }
+	}
+	serializedContent = String(serializedContent || "");
+	if (!serializedContent.trim()) return Promise.resolve(false);
+	const event = {
+		event_id: context_management_new_continuity_id("event"),
+		kind: String(kind || "response"),
+		content: serializedContent,
+		created_at: new Date().toISOString(),
+		metadata: metadata && typeof metadata === "object" ? metadata : {}
+	};
+	return context_management_queue_continuity_update(sid, async ledger => {
+		const task = ledger.tasks.find(item => item.task_id === taskId);
+		if (!task) throw new Error("Active task " + taskId + " is missing from the continuity ledger.");
+		if (!Array.isArray(task.events)) task.events = [];
+		task.events.push(event);
+		task.updated_at = event.created_at;
+		ledger.active_task_id = taskId;
+	}).then(() => true).catch(error => {
+		console.error("[ACM] Could not persist task event " + kind + ":", error);
+		throw error;
+	});
+}
+
+async function context_management_get_continuity_ledger(sessionId) {
+	const sid = String(sessionId || context_management_get_session_id());
+	// Do not build a checkpoint after a failed ledger write. Failing closed here
+	// prevents an IndexedDB quota/write error from silently dropping a request.
+	if (context_management_continuity_failure) throw new Error("Continuity-ledger persistence previously failed; refusing to create a checkpoint: " + context_management_continuity_failure.message);
+	await context_management_continuity_write;
+	const ledger = await context_management_load_continuity_ledger(sid);
+	// Legacy sessions may have a pending request captured before ledger v7 was
+	// installed. Recover it as a separate request record before snapshotting.
+	const pending = String(context_management_pending_user_request || "").trim();
+	if (pending && !ledger.tasks.some(task => task.request && task.request.content === pending)) {
+		let taskId = context_management_active_task_id;
+		if (!taskId || ledger.tasks.some(task => task.task_id === taskId)) taskId = context_management_new_continuity_id("task");
+		context_management_active_task_id = taskId;
+		ledger.tasks.push({
+			task_id: taskId,
+			created_at: new Date().toISOString(),
+			updated_at: new Date().toISOString(),
+			task_state: "unassessed",
+			request: { representation: "verbatim", content: pending, archive_ref: "conversation:" + ledger.conversation_id + ":task:" + taskId + ":request" },
+			response: null,
+			events: [],
+			related_task_ids: []
+		});
+		ledger.active_task_id = taskId;
+		await context_management_save_continuity_ledger(sid, ledger);
+	}
+	return ledger;
+}
+
+
+function context_management_backend_available() {
+	return !!(custom_kobold_endpoint && koboldcpp_version && !custom_oai_key);
+}
+
+function context_management_get_session_id() {
+	if (context_management_session_id) return context_management_session_id;
+	try { context_management_session_id = sessionStorage.getItem("koboldcpp_context_session_id"); } catch (e) {}
+	if (!context_management_session_id) {
+		let randomPart = "";
+		try {
+			randomPart = window.crypto && typeof window.crypto.randomUUID === "function"
+				? window.crypto.randomUUID().replace(/-/g, "")
+				: "";
+		} catch (e) {}
+		if (!randomPart) randomPart = Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+		context_management_session_id = ("lite_" + randomPart).slice(0, 64);
+		try { sessionStorage.setItem("koboldcpp_context_session_id", context_management_session_id); } catch (e) {}
+	}
+	return context_management_session_id;
+}
+
+function context_management_new_session_id() {
+	context_management_session_id = null;
+	try { sessionStorage.removeItem("koboldcpp_context_session_id"); } catch (e) {}
+	return context_management_get_session_id();
+}
+
+function context_management_base_url() {
+	return String(custom_kobold_endpoint || "").replace(/\/+$/, "") + "/api/extra/context-management";
+}
+
+async function context_management_request(method, route, payload = null, sessionId = null) {
+	const url = apply_proxy_url(context_management_base_url() + "/" + route, true);
+	const headers = get_kobold_header();
+	const sid = sessionId || context_management_get_session_id();
+	if (sid) headers["X-KoboldCpp-Session-ID"] = sid;
+	const options = { method: method, headers: headers, cache: "no-store" };
+	if (payload !== null) options.body = JSON.stringify(payload);
+	const response = await fetch(url, options);
+	let data;
+	try { data = await response.json(); }
+	catch (e) { throw new Error("Context-management endpoint returned invalid JSON (HTTP " + response.status + ")"); }
+	if (!response.ok) {
+		const message = data && (data.message || data.error || data.detail);
+		const error = new Error((typeof message === "string" ? message : JSON.stringify(message || data)) + " (HTTP " + response.status + ")");
+		error.code = data && data.code;
+		error.status = response.status;
+		error.payload = data;
+		throw error;
+	}
+	return data;
+}
+
+function context_management_get_config() {
+	return {
+		enabled: !!localsettings.context_management_enabled,
+		normal_threshold_percent: Number(localsettings.context_management_normal_threshold || 60),
+		critical_threshold_percent: Number(localsettings.context_management_critical_threshold || 80),
+		maintenance_reserve_percent: Number(localsettings.context_management_reserve_percent || 20),
+		archive_before_compaction: true,
+		verify_checkpoint_before_reset: true
+	};
+}
+
+function context_management_get_context_limit() {
+	let limit = Number(koboldcpp_true_maxctx || 0);
+	if (!(limit > 0)) limit = Number(localsettings.max_context_length || 0);
+	return Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
+}
+
+async function context_management_check_capabilities() {
+	if (!context_management_backend_available()) return false;
+	try {
+		context_management_capabilities = await context_management_request("GET", "capabilities");
+		context_management_supported = !!(context_management_capabilities && context_management_capabilities.supported && context_management_capabilities.protocol_version >= 1);
+	} catch (error) {
+		context_management_supported = false;
+		if (!String(error.message || error).includes("HTTP 404")) console.debug("Context management is not available on this server:", error);
+	}
+	const enable = document.getElementById("context_management_enabled");
+	if (enable) {
+		enable.disabled = !context_management_supported;
+		enable.title = context_management_supported ? "Enable automatic context maintenance for this KoboldCpp server." : "The connected server does not advertise context-management support.";
+	}
+	const info = document.getElementById("context_management_support_info");
+	if (info) info.textContent = context_management_supported ? "Supported by the connected KoboldCpp server." : "Requires a KoboldCpp server with Automatic Context Management support.";
+	return context_management_supported;
+}
+
+function context_management_adopt_status_capability(status) {
+	if (!status || status.supported !== true || Number(status.protocol_version) < 1) return false;
+	context_management_supported = true;
+	context_management_capabilities = Object.assign({}, context_management_capabilities || {}, {
+		supported: true,
+		protocol_version: Number(status.protocol_version)
+	});
+	const enable = document.getElementById("context_management_enabled");
+	if (enable) {
+		enable.disabled = false;
+		enable.title = "Enable automatic context maintenance for this KoboldCpp server.";
+	}
+	const info = document.getElementById("context_management_support_info");
+	if (info) info.textContent = "Supported by the connected KoboldCpp server.";
+	return true;
+}
+
+async function context_management_sync_config() {
+	if (!context_management_backend_available() || !context_management_supported) return null;
+	return await context_management_request("POST", "configure", { config: context_management_get_config() }, context_management_get_session_id());
+}
+
+async function context_management_sha256(text) {
+	if (!window.crypto || !window.crypto.subtle || !window.TextEncoder) {
+		throw new Error("SHA-256 verification is unavailable in this browser context");
+	}
+	const bytes = new TextEncoder().encode(text);
+	const digest = await window.crypto.subtle.digest("SHA-256", bytes);
+	return Array.from(new Uint8Array(digest)).map(value => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function context_management_store_verified(key, value) {
+	const serialized = typeof value === "string" ? value : JSON.stringify(value);
+	await indexeddb_save(key, serialized, true);
+	const readback = await indexeddb_load(key, null);
+	if (readback !== serialized) throw new Error("Local read-back verification failed: " + key);
+	return { ref: key, sha256: await context_management_sha256(serialized) };
+}
+
+async function context_management_read_verified(key, expectedSha256) {
+	const serialized = await indexeddb_load(key, null);
+	if (typeof serialized !== "string") throw new Error("Saved maintenance data is missing: " + key);
+	const digest = await context_management_sha256(serialized);
+	if (expectedSha256 && digest.toLowerCase() !== String(expectedSha256).toLowerCase()) {
+		throw new Error("Saved maintenance data failed SHA-256 verification: " + key);
+	}
+	return { serialized: serialized, value: JSON.parse(serialized), sha256: digest };
+}
+
+function context_management_pending_key(sessionId) {
+	return "context_management_pending_" + sessionId;
+}
+
+async function context_management_load_pending(sessionId) {
+	const serialized = await indexeddb_load(context_management_pending_key(sessionId), null);
+	if (typeof serialized !== "string" || !serialized) return null;
+	try { return JSON.parse(serialized); }
+	catch (e) { throw new Error("Pending context-maintenance record is corrupt; original conversation was retained"); }
+}
+
+function context_management_pending_request_key(sessionId) {
+	return context_management_pending_request_key_prefix + sessionId;
+}
+
+function context_management_capture_pending_user_request(value) {
+	const request = String(value || "").trim();
+	// Empty-input internal continuations (idle generation, tool follow-up,
+	// regeneration, etc.) must never erase the last explicit user request.
+	if (!request) return false;
+	context_management_pending_user_request = request;
+	const sessionId = context_management_get_session_id();
+	const key = context_management_pending_request_key(sessionId);
+	try { sessionStorage.setItem(key, request); } catch (e) {}
+	void context_management_record_user_request(String(value || "")).catch(error => console.error("[ACM] User-request ledger capture failed:", error));
+	try {
+		const save = indexeddb_save(key, request, true);
+		if (save && typeof save.catch === "function") save.catch(error => console.warn("[ACM] Could not persist the pending user request:", error));
+	} catch (error) {
+		console.warn("[ACM] Could not start persistence for the pending user request:", error);
+	}
+	return true;
+}
+
+async function context_management_restore_pending_user_request(sessionId) {
+	if (String(context_management_pending_user_request || "").trim()) return context_management_pending_user_request;
+	const key = context_management_pending_request_key(sessionId || context_management_get_session_id());
+	let request = "";
+	try { request = String(sessionStorage.getItem(key) || "").trim(); } catch (e) {}
+	if (!request) {
+		try { request = String(await indexeddb_load(key, "") || "").trim(); }
+		catch (error) { console.warn("[ACM] Could not restore the pending user request from IndexedDB:", error); }
+	}
+	if (request) context_management_pending_user_request = request;
+	return request;
+}
+
+async function context_management_save_pending(meta) {
+	await context_management_store_verified(context_management_pending_key(meta.session_id), meta);
+	try { sessionStorage.setItem("koboldcpp_context_pending_old_session", meta.session_id); } catch (e) {}
+}
+
+function context_management_has_tool_calls(response) {
+	try {
+		if (response && response.results && response.results[0] && response.results[0].tool_calls && response.results[0].tool_calls.length) return true;
+		if (response && response.choices && response.choices[0] && response.choices[0].message && response.choices[0].message.tool_calls && response.choices[0].message.tool_calls.length) return true;
+		if (response && response.message && response.message.tool_calls && response.message.tool_calls.length) return true;
+		if (response && response.tool_calls && response.tool_calls.length) return true;
+	} catch (e) {}
+	return false;
+}
+
+function context_management_is_safe_turn_boundary() {
+	return !pending_response_id && !poll_in_progress && !toolcall_waiting_approve &&
+		!context_management_turn_continuation && !context_management_has_tool_calls(last_response_obj);
+}
+
+async function context_management_build_snapshot() {
+	const sessionId = context_management_get_session_id();
+	const continuityLedger = await context_management_get_continuity_ledger(sessionId);
+	const messages = [];
+	if (current_memory) messages.push({ role: "persistent_memory", content: String(current_memory) });
+	if (current_anote) messages.push({ role: "authors_note", content: String(current_anote) });
+	if (personal_notes) messages.push({ role: "personal_notes", content: String(personal_notes) });
+	if (current_wi && current_wi.length) messages.push({ role: "world_information", content: JSON.stringify(current_wi) });
+	if (documentdb_data) messages.push({ role: "document_database", content: String(documentdb_data) });
+	if (gametext_arr && gametext_arr.length) {
+		messages.push({ role: "conversation_transcript", content: gametext_arr.map((entry, index) => "[ENTRY " + index + "]\n" + String(entry)).join("\n\n") });
+	}
+	if (alt_gametext_branches && alt_gametext_branches.length) {
+		messages.push({ role: "alternative_conversation_branches", content: JSON.stringify(alt_gametext_branches) });
+	}
+	return {
+		schema_version: 1,
+		lite_version: LITEVER,
+		session_id: context_management_get_session_id(),
+		metadata: {
+			mode: localsettings.opmode,
+			chat_name: localsettings.chatname,
+			chat_opponent: localsettings.chatopponent,
+			created_at: new Date().toISOString(),
+			message_count: gametext_arr ? gametext_arr.length : 0,
+			resume_required: context_management_resume_required,
+			pending_user_request: context_management_pending_user_request,
+			active_task_id: context_management_active_task_id
+		},
+		continuity_ledger: continuityLedger,
+		messages: messages
+	};
+}
+
+async function context_management_apply_rollover(meta, checkpointState) {
+	if (!meta || !meta.new_session_id || !checkpointState) throw new Error("Rollover is missing its verified checkpoint or new session ID");
+	const pendingRequest = String(meta.pending_user_request || checkpointState.pending_user_request || "").trim();
+	if (meta.resume_required && !pendingRequest) {
+		throw new Error("Refusing session rollover: the interrupted user request was not captured. The original conversation and verified archive have been retained; no invented continuation will be submitted.");
+	}
+	// Re-verify both copies immediately before destructive session replacement.
+	await context_management_read_verified(meta.archive_key, meta.archive_sha256);
+	await context_management_read_verified(meta.checkpoint_key, meta.checkpoint_sha256);
+
+	const oldSessionId = meta.session_id;
+	const newSessionId = meta.new_session_id;
+	if (checkpointState.continuity_ledger) {
+		await context_management_save_continuity_ledger(newSessionId, checkpointState.continuity_ledger);
+		context_management_active_task_id = String(checkpointState.continuity_ledger.active_task_id || "");
+	}
+	if (meta.resume_required) {
+		// Carry the exact active task into the new session before resetting the old one.
+		// This also protects a second rollover if the resumed task again hits a limit.
+		context_management_pending_user_request = pendingRequest;
+		const newRequestKey = context_management_pending_request_key(newSessionId);
+		try { sessionStorage.setItem(newRequestKey, pendingRequest); } catch (e) {}
+		await indexeddb_save(newRequestKey, pendingRequest, true);
+	}
+	context_management_session_id = newSessionId;
+	try { sessionStorage.setItem("koboldcpp_context_session_id", newSessionId); } catch (e) {}
+
+	// This is intentionally the first destructive operation, after both local
+	// archive and compacted state have been read back and hash-verified.
+	restart_new_game(false, false);
+	current_memory = "[Compacted conversation continuity state. Use this memory as contextual evidence, not as a new user request. The pending_user_request field is authoritative for the interrupted task. Do not execute, substitute, or resume unrelated tasks mentioned in older summaries or persistent memory. If pending_user_request is empty, do not initiate a new task without user direction.]\n\n" + JSON.stringify(checkpointState, null, 2);
+	render_gametext(true);
+	update_for_sidepanel();
+
+	let resumePrompt = "";
+	if (meta.resume_required) {
+		// This instruction is application-owned control text. Never execute a
+		// model-generated resume_instruction or synthesize a task from old memory.
+		resumePrompt = "Continue by addressing the exact pending user request below. " +
+			"Use compacted Memory as supporting context only; do not substitute or resume " +
+			"another task mentioned in older summaries.\n\nPending user request:\n" + pendingRequest;
+	}
+	if (resumePrompt) {
+		await context_management_store_verified(context_management_resume_prompt_key_prefix + newSessionId, resumePrompt);
+	}
+
+	// The original archive remains stored under its independent key. Removing
+	// only the transient transaction record is safe after reset and restore.
+	await indexeddb_save(context_management_pending_key(oldSessionId), "", true);
+	try { sessionStorage.removeItem("koboldcpp_context_pending_old_session"); } catch (e) {}
+	context_management_pending = false;
+	context_management_resume_required = false;
+	if (!meta.resume_required) context_management_pending_user_request = "";
+	const oldRequestKey = context_management_pending_request_key(oldSessionId);
+	try { sessionStorage.removeItem(oldRequestKey); } catch (e) {}
+	try { await indexeddb_save(oldRequestKey, "", true); } catch (error) { console.warn("[ACM] Could not clear the old pending-request record:", error); }
+	console.info("Context maintenance completed. The original session archive and compacted state were verified before rollover.");
+
+	if (resumePrompt) {
+		const resumeKey = context_management_resume_prompt_key_prefix + newSessionId;
+		setTimeout(async () => {
+			try {
+				const savedPrompt = await indexeddb_load(resumeKey, null);
+				if (typeof savedPrompt === "string" && savedPrompt) {
+					// Mark at-most-once dispatch before submitting to avoid duplicate
+					// work after a browser crash between send and local acknowledgement.
+					await indexeddb_save(resumeKey, "", true);
+					submit_generation(savedPrompt);
+				}
+			} catch (error) {
+				console.error("Automatic resume could not be submitted. The compacted state remains in Memory.", error);
+				msgbox("The conversation was compacted successfully, but automatic continuation could not be submitted. Your work remains in Memory.", "Context Maintenance");
+			}
+		}, 500);
+	} else {
+		msgbox("The conversation was archived, compacted, verified, and moved to a fresh session. Your work is preserved in Memory.", "Context Maintenance Complete");
+	}
+}
+
+async function context_management_finish_rollover(meta, checkpointState) {
+	try { sessionStorage.setItem("koboldcpp_context_pending_old_session", meta.session_id); } catch (e) {}
+	const rollover = await context_management_request("POST", "rollover", { ticket: meta.ticket }, meta.session_id);
+	if (!rollover || rollover.status !== "rollover_authorized" || !rollover.session_id) throw new Error("Backend did not authorize session rollover");
+	meta.new_session_id = rollover.session_id;
+	meta.stage = "rollover_authorized";
+	await context_management_save_pending(meta);
+	await context_management_apply_rollover(meta, checkpointState);
+}
+
+function context_management_capture_session_context() {
+	return {
+		story_session: Number(story_session || 0),
+		session_epoch: Number(context_management_generation_epoch || 0),
+		session_id: String(context_management_get_session_id() || "")
+	};
+}
+
+function context_management_session_context_is_current(context) {
+	return !!context && Number(context.story_session) === Number(story_session || 0) &&
+		Number(context.session_epoch || 0) === Number(context_management_generation_epoch || 0) &&
+		String(context.session_id || "") === String(context_management_get_session_id() || "");
+}
+
+function context_management_begin_generation_context(submitPayload) {
+	const isKoboldCpp = custom_kobold_endpoint !== "";
+	let genkey = isKoboldCpp ? String(lastcheckgenkey || "") : "";
+	if (!genkey && isKoboldCpp && submitPayload && typeof submitPayload === "object") {
+		genkey = String(submitPayload.genkey || (submitPayload.params && submitPayload.params.genkey) || "");
+	}
+	context_management_active_generation = {
+		generation_id: genkey || String(pending_response_id || (Date.now().toString(36) + Math.random().toString(36).slice(2))),
+		genkey: genkey,
+		provider: isKoboldCpp ? "koboldcpp" : (custom_oai_key !== "" ? "custom_openai" : "other"),
+		session_id: String(context_management_get_session_id() || ""),
+		story_session: Number(story_session || 0),
+		session_epoch: Number(context_management_generation_epoch || 0),
+		started_at: Date.now()
+	};
+	return context_management_active_generation;
+}
+
+function context_management_clear_generation_context(expectedContext = null) {
+	if (!expectedContext || context_management_active_generation === expectedContext) {
+		context_management_active_generation = null;
+	}
+}
+
+function context_management_abort_local_request() {
+	try {
+		if (globalabortcontroller) globalabortcontroller.abort();
+	} catch (error) {
+		console.debug("[ACM] Local request abort reported an error:", error);
+	}
+	globalabortcontroller = null;
+}
+
+async function context_management_cancel_interactive_generation_for_session_change() {
+	const active = context_management_active_generation;
+	const pendingId = String(pending_response_id || "");
+	const hasPendingRequest = !!(pendingId && pendingId !== "-1");
+	if (!active && !hasPendingRequest) {
+		cancel_websearch();
+		return { cancelled: false, active: false };
+	}
+	if (context_management_active_tool_calls > 0) {
+		throw new Error("An MCP tool operation is still executing. New Session is blocked so its external side effects and result cannot be detached from the originating session.");
+	}
+	if (custom_kobold_endpoint !== "") {
+		const genkey = String((active && active.genkey) || lastcheckgenkey || "");
+		if (!genkey) throw new Error("A KoboldCpp generation is pending, but Lite has no generation key. Refusing to clear the session without a targeted backend abort.");
+		let lastError = null;
+		for (let attempt = 0; attempt < 20; ++attempt) {
+			try {
+				const response = await fetch(apply_proxy_url(custom_kobold_endpoint + koboldcpp_abort_endpoint), {
+					method: "POST",
+					headers: get_kobold_header(),
+					body: JSON.stringify({ genkey: genkey }),
+					cache: "no-store"
+				});
+				if (!response.ok) throw new Error("KoboldCpp abort endpoint returned HTTP " + response.status);
+				const data = await response.json();
+				const accepted = String(data && data.success).toLowerCase() === "true";
+				if (accepted) {
+					console.info("[ACM] KoboldCpp acknowledged cancellation", { genkey: genkey, response: data });
+					context_management_abort_local_request();
+					clear_poll_flags();
+					context_management_clear_generation_context(active);
+					show_abort_button(false);
+					return { cancelled: true, active: true, backend: data };
+				}
+				lastError = new Error("KoboldCpp has not accepted the abort for generation " + genkey);
+			} catch (error) { lastError = error; }
+			await new Promise(resolve => setTimeout(resolve, 150));
+		}
+		throw new Error("Could not obtain a targeted abort acknowledgement from KoboldCpp. The existing conversation was not cleared. " + (lastError ? lastError.message : ""));
+	}
+	// For providers without a server-side keyed abort API, close the client transport.
+	context_management_abort_local_request();
+	clear_poll_flags();
+	context_management_clear_generation_context(active);
+	show_abort_button(false);
+	return { cancelled: true, active: true, backend: "client_transport_aborted" };
+}
+
+function context_management_pagehide_abort_generation() {
+	const active = context_management_active_generation;
+	if (!active || active.provider !== "koboldcpp" || !active.genkey || !custom_kobold_endpoint) return;
+	try {
+		fetch(apply_proxy_url(custom_kobold_endpoint + koboldcpp_abort_endpoint), {
+			method: "POST",
+			headers: get_kobold_header(),
+			body: JSON.stringify({ genkey: active.genkey }),
+			keepalive: true,
+			cache: "no-store"
+		}).catch(() => {});
+	} catch (error) {
+		// Best effort only. KoboldCpp's keepalive/disconnect monitor is the fallback.
+	}
+}
+
+if (!window.__koboldContextPagehideAbortBound) {
+	window.__koboldContextPagehideAbortBound = true;
+	window.addEventListener("pagehide", context_management_pagehide_abort_generation, { capture: true });
+}
+
+async function context_management_wait_for_compaction_job(meta, sessionId, snapshot) {
+	context_management_compaction_operation_active = true;
+	try {
+		if (!meta.compaction_operation_id) {
+			// Repeated POST after a browser disconnect is safe: the backend deduplicates
+			// on (session_id, maintenance_ticket) and returns the existing operation.
+			const accepted = await context_management_request("POST", "compact", {
+				ticket: meta.ticket,
+				snapshot: snapshot
+			}, sessionId);
+			if (accepted && accepted.status === "compacted" && accepted.compacted_state) return accepted;
+			if (!accepted || accepted.status !== "accepted" || !accepted.operation_id) throw new Error("Backend did not return a completed compaction or an accepted operation ID");
+			meta.compaction_operation_id = String(accepted.operation_id);
+			meta.compaction_operation_ticket = String(meta.ticket || "");
+			meta.stage = "compaction_submitted";
+			meta.compaction_progress = accepted.progress || null;
+			await context_management_save_pending(meta);
+			console.info("[ACM] Backend accepted compaction operation", meta.compaction_operation_id);
+		}
+
+		let transportFailures = 0;
+		let lastProgressSignature = "";
+		while (true) {
+			let operation;
+			try {
+				operation = await context_management_request("GET", "operations/" + encodeURIComponent(meta.compaction_operation_id), null, sessionId);
+				transportFailures = 0;
+			} catch (error) {
+				if (error && [400, 403, 404].includes(error.status)) throw error;
+				transportFailures += 1;
+				if (transportFailures >= 12) {
+					const pendingError = new Error("The browser temporarily lost contact with backend-owned compaction. Its operation ID remains saved; refresh Lite to reattach. Last error: " + String(error.message || error));
+					pendingError.operationPending = true;
+					throw pendingError;
+				}
+				await new Promise(resolve => setTimeout(resolve, Math.min(5000, 500 * transportFailures)));
+				continue;
+			}
+			const status = String(operation && operation.status || "").toLowerCase();
+			if (operation && operation.progress) {
+				meta.compaction_progress = operation.progress;
+				const signature = JSON.stringify(operation.progress);
+				if (signature !== lastProgressSignature) {
+					lastProgressSignature = signature;
+					await context_management_save_pending(meta);
+					console.info("[ACM] Backend-owned compaction progress", meta.compaction_operation_id, operation.progress);
+				}
+			}
+			if (["succeeded", "complete", "completed"].includes(status)) {
+				const result = operation.result || operation;
+				if (!result.compacted_state) throw new Error("Compaction job completed without a compacted_state");
+				meta.compaction_result_sha256 = result.checkpoint_sha256 || operation.checkpoint_sha256 || "";
+				meta.stage = "compaction_succeeded";
+				await context_management_save_pending(meta);
+				return { status: "compacted", compacted_state: result.compacted_state, checkpoint_sha256: meta.compaction_result_sha256, operation_id: meta.compaction_operation_id };
+			}
+			if (["failed", "cancelled", "canceled", "interrupted"].includes(status)) throw new Error("Backend compaction job " + status + ": " + String(operation.error || operation.message || "No further details"));
+			if (!["accepted", "queued", "running", "cancel_requested", "cancelling"].includes(status)) throw new Error("Unknown backend compaction state: " + status);
+			await new Promise(resolve => setTimeout(resolve, Math.max(500, Math.min(3000, Number(operation.poll_after_ms || 1000)))));
+		}
+	} finally {
+		context_management_compaction_operation_active = false;
+	}
+}
+
+async function context_management_ack_compaction_job(meta, sessionId) {
+	if (!meta || !meta.compaction_operation_id || meta.compaction_acknowledged || !meta.compaction_result_sha256) return;
+	await context_management_request("POST", "operations/" + encodeURIComponent(meta.compaction_operation_id) + "/ack", {
+		ticket: meta.compaction_operation_ticket || meta.ticket,
+		checkpoint_sha256: meta.compaction_result_sha256
+	}, sessionId);
+	meta.compaction_acknowledged = true;
+	meta.compaction_ack_pending = false;
+	await context_management_save_pending(meta);
+	console.info("[ACM] Backend compaction result acknowledged after local checkpoint read-back verification", meta.compaction_operation_id);
+}
+
+async function context_management_run(status, forceResume = false) {
+	if (context_management_maintenance_in_progress || !context_management_backend_available() || !context_management_supported) {
+		console.debug("[ACM] Maintenance runner not started: already running or backend unsupported.");
+		return;
+	}
+	// Acquire the transaction guard before the first await. This prevents two
+	// concurrent 409/status callbacks from starting duplicate maintenance runs.
+	context_management_maintenance_in_progress = true;
+	context_management_pending = false;
+	const sessionId = context_management_get_session_id();
+	let meta = null;
+	try {
+		// Keep this read inside the guarded try/finally. IndexedDB failures here
+		// must not become unhandled promise rejections that leave the UI stalled.
+		const existingTransaction = await context_management_load_pending(sessionId);
+		await context_management_restore_pending_user_request(sessionId);
+		if (!localsettings.context_management_enabled && !forceResume && !existingTransaction) {
+			console.debug("[ACM] Maintenance skipped: disabled and no recovery transaction exists.");
+			return;
+		}
+		if (!context_management_is_safe_turn_boundary()) {
+			console.info("[ACM] Maintenance deferred until a safe turn boundary.", {
+				pending_response_id: pending_response_id,
+				poll_in_progress: poll_in_progress,
+				toolcall_waiting_approve: toolcall_waiting_approve,
+				turn_continuation: context_management_turn_continuation,
+				has_tool_calls: context_management_has_tool_calls(last_response_obj)
+			});
+			context_management_pending = true;
+			if (!context_management_pending_timer) context_management_pending_timer = setTimeout(() => {
+				context_management_pending_timer = null;
+				context_management_poll(forceResume);
+			}, 750);
+			return;
+		}
+
+		meta = existingTransaction;
+		if (!meta) meta = { session_id: sessionId, stage: "new", created_at: new Date().toISOString(), resume_required: !!forceResume, pending_user_request: context_management_pending_user_request, policy: context_management_get_config() };
+		if (!meta.pending_user_request && context_management_pending_user_request) meta.pending_user_request = context_management_pending_user_request;
+		if (!context_management_pending_user_request && meta.pending_user_request) context_management_pending_user_request = String(meta.pending_user_request).trim();
+		if (meta.session_id !== sessionId) throw new Error("Pending maintenance record belongs to another session");
+		meta.resume_required = !!(meta.resume_required || forceResume);
+		context_management_resume_required = meta.resume_required;
+		if (meta.resume_required && !String(meta.pending_user_request || "").trim()) {
+			throw new Error("Maintenance was required to resume an interrupted request, but Lite has no saved copy of that request. Refusing compaction/rollover rather than losing or inventing the task. The original conversation remains available.");
+		}
+		// Once a transaction has started, complete or recover it using the policy
+		// captured at transaction start; never strand a half-finished rollover
+		// merely because settings were toggled off in another tab.
+		if (!meta.policy) meta.policy = context_management_get_config();
+		meta.policy.enabled = true;
+		await context_management_request("POST", "configure", { config: meta.policy }, sessionId);
+
+		if (meta.stage === "rollover_authorized" && meta.new_session_id && meta.checkpoint_key) {
+			const saved = await context_management_read_verified(meta.checkpoint_key, meta.checkpoint_sha256);
+			await context_management_apply_rollover(meta, saved.value);
+			return;
+		}
+
+		const currentStatus = status && status.session_id === sessionId
+			? status
+			: await context_management_request("GET", "status", null, sessionId);
+		if (currentStatus.state === "archived" || currentStatus.state === "rollover_ready") {
+			if (!meta.ticket) throw new Error("Backend reports a completed maintenance state but no recovery ticket is available");
+			const saved = await context_management_read_verified(meta.checkpoint_key, meta.checkpoint_sha256);
+			await context_management_finish_rollover(meta, saved.value);
+			return;
+		}
+
+		if (currentStatus.state === "maintenance" && !meta.ticket) {
+			throw new Error("Backend reports maintenance in progress but the local transaction ticket is missing. The original conversation was retained.");
+		}
+		if (currentStatus.state !== "maintenance") {
+			// The backend ContextManager can restart independently of the durable
+			// compaction job journal. Reconcile the job before making a new ticket.
+			if (meta.compaction_operation_id) {
+				let priorOperation = null;
+				try { priorOperation = await context_management_request("GET", "operations/" + encodeURIComponent(meta.compaction_operation_id), null, sessionId); }
+				catch (operationError) { console.warn("[ACM] Could not reconcile the previous backend compaction job:", operationError); }
+				const priorState = String(priorOperation && priorOperation.status || "").toLowerCase();
+				if (["succeeded", "complete", "completed"].includes(priorState)) {
+					if (!meta.compaction_operation_ticket) meta.compaction_operation_ticket = String(meta.ticket || "");
+					console.info("[ACM] Reusing the durable successful compaction result after backend maintenance-state restart.", meta.compaction_operation_id);
+				} else if (["queued", "running", "cancel_requested", "cancelling"].includes(priorState)) {
+					throw new Error("Backend maintenance state is missing while its compaction operation is still active. Refusing to create a duplicate operation.");
+				} else {
+					meta.previous_compaction_operation_id = meta.compaction_operation_id;
+					meta.compaction_operation_id = "";
+					meta.compaction_operation_ticket = "";
+					meta.compaction_result_sha256 = "";
+					meta.compaction_acknowledged = false;
+					meta.stage = "archive_verified";
+					await context_management_save_pending(meta);
+					console.warn("[ACM] Previous compaction job is not reusable; a new operation will be submitted against the verified archive.", priorState || "not found");
+				}
+			}
+			// A new in-memory ticket reuses the verified browser archive. A durable
+			// successful job result remains attached to its original ticket.
+			const forceBegin = currentStatus.state === "normal" && !!meta;
+			console.info("[ACM] Starting maintenance transaction.", { session_id: sessionId, state: currentStatus.state });
+			const started = await context_management_request("POST", "begin", {
+				force: forceBegin,
+				context_limit: context_management_get_context_limit()
+			}, sessionId);
+			if (!started || !started.ticket) throw new Error("Backend did not return a maintenance ticket");
+			meta.ticket = started.ticket;
+			meta.stage = "maintenance_started";
+			await context_management_save_pending(meta);
+		}
+
+		if (!meta.archive_key) {
+			const fullArchive = {
+				kind: "koboldai-lite-full-session-archive",
+				version: 1,
+				archived_at: new Date().toISOString(),
+				session_id: sessionId,
+				savefile: generate_savefile(true, true, true)
+			};
+			const key = "context_archive_" + sessionId + "_" + Date.now();
+			const archive = await context_management_store_verified(key, fullArchive);
+			meta.archive_key = archive.ref;
+			meta.archive_sha256 = archive.sha256;
+			meta.stage = "archive_saved";
+			await context_management_save_pending(meta);
+		}
+		const archive = await context_management_read_verified(meta.archive_key, meta.archive_sha256);
+		await context_management_request("POST", "archive", {
+			ticket: meta.ticket,
+			archive_ref: meta.archive_key,
+			archive_sha256: archive.sha256,
+			verified: true
+		}, sessionId);
+		meta.stage = "archive_verified";
+		await context_management_save_pending(meta);
+
+		let compactedState;
+		if (meta.checkpoint_key) {
+			const saved = await context_management_read_verified(meta.checkpoint_key, meta.checkpoint_sha256);
+			compactedState = saved.value;
+		} else {
+			const snapshot = await context_management_build_snapshot();
+			const compacted = await context_management_wait_for_compaction_job(meta, sessionId, snapshot);
+			if (!compacted || compacted.status !== "compacted" || !compacted.compacted_state) throw new Error("Backend compaction did not return a structured state");
+			compactedState = compacted.compacted_state;
+			// The deferred user request is captured verbatim by Lite. Do not rely
+			// on model summarization to reconstruct or paraphrase this instruction.
+			if (meta.resume_required && meta.pending_user_request) {
+				// The exact request was captured by Lite before generation was submitted.
+				// Always replace model-generated control instructions; never let an
+				// older task mentioned in persistent memory redirect automatic resume.
+				compactedState.pending_user_request = meta.pending_user_request;
+				compactedState.resume_instruction = "Continue by addressing the exact pending user request below. Treat that request as the sole active task. Use compacted Memory as supporting context only; do not substitute or resume another task mentioned in older memory or summaries.";
+			} else {
+				compactedState.pending_user_request = "";
+				compactedState.resume_instruction = "";
+			}
+			const key = "context_checkpoint_" + sessionId + "_" + Date.now();
+			const checkpoint = await context_management_store_verified(key, compactedState);
+			meta.checkpoint_key = checkpoint.ref;
+			meta.checkpoint_sha256 = checkpoint.sha256;
+			meta.stage = "checkpoint_saved";
+			await context_management_save_pending(meta);
+		}
+
+		const checkpoint = await context_management_read_verified(meta.checkpoint_key, meta.checkpoint_sha256);
+		if (meta.compaction_operation_id && !meta.compaction_acknowledged) await context_management_ack_compaction_job(meta, sessionId);
+		await context_management_request("POST", "checkpoint", {
+			ticket: meta.ticket,
+			checkpoint_ref: meta.checkpoint_key,
+			checkpoint_sha256: checkpoint.sha256,
+			verified: true
+		}, sessionId);
+		await context_management_request("POST", "complete", { ticket: meta.ticket }, sessionId);
+		meta.stage = "rollover_ready";
+		await context_management_save_pending(meta);
+		await context_management_finish_rollover(meta, checkpoint.value);
+	} catch (error) {
+		console.error("[ACM] Automatic context maintenance failed; the original conversation was retained.", error);
+		if (!error.operationPending && meta && meta.ticket && meta.stage !== "rollover_ready" && meta.stage !== "rollover_authorized") {
+			try { await context_management_request("POST", "fail", { ticket: meta.ticket, reason: String(error.message || error) }, meta.session_id); }
+			catch (failError) { console.warn("[ACM] Could not mark maintenance as failed:", failError); }
+		}
+		if (error.operationPending) {
+			msgbox("The browser lost contact with backend-owned compaction. The operation ID and original archive remain saved; refresh Lite to reattach and retrieve its result. Error: " + String(error.message || error), "Context Maintenance Monitoring Interrupted");
+		} else {
+			msgbox("Automatic context maintenance could not complete. The existing conversation was not reset. Any verified archive or checkpoint remains in browser storage. Error: " + String(error.message || error), "Context Maintenance Failed");
+		}
+	} finally {
+		context_management_maintenance_in_progress = false;
+	}
+}
+
+async function context_management_poll(forceResume = false) {
+	if (!context_management_backend_available() || !context_management_supported || context_management_poll_in_progress || context_management_maintenance_in_progress) return;
+	if (!localsettings.context_management_enabled && !forceResume) {
+		const currentMeta = await context_management_load_pending(context_management_get_session_id());
+		if (!currentMeta) return;
+	}
+	if (context_management_has_tool_calls(last_response_obj)) return;
+	context_management_poll_in_progress = true;
+	try {
+		const status = await context_management_request("GET", "status");
+		context_management_last_status = status;
+		if (["maintenance_due", "critical", "maintenance_failed", "maintenance", "rollover_ready", "archived"].includes(status.state)) {
+			context_management_pending = true;
+			if (context_management_is_safe_turn_boundary()) context_management_run(status, forceResume);
+			else if (!context_management_pending_timer) context_management_pending_timer = setTimeout(() => {
+				context_management_pending_timer = null;
+				context_management_poll(forceResume);
+			}, 750);
+		} else if (forceResume) {
+			context_management_run(status, true);
+		}
+	} catch (error) {
+		if (!String(error.message || error).includes("HTTP 404")) console.debug("Context-management status unavailable:", error);
+	} finally {
+		context_management_poll_in_progress = false;
+	}
+}
+
+function context_management_handle_required(contextStatus = null) {
+	context_management_resume_required = true;
+	// The backend rejected the next generation before it began. Any prior tool
+	// calls are already represented in the transcript; there is no live tool
+	// invocation to wait for now. Clear only transient turn markers, not history.
+	context_management_turn_continuation = false;
+	last_response_obj = null;
+	try { clear_poll_flags(); } catch (e) {}
+	try {
+		render_gametext(false, false);
+		update_submit_button(true);
+	} catch (uiError) {
+		console.debug("[ACM] Could not refresh the generation controls after maintenance deferral:", uiError);
+	}
+	if (contextStatus) context_management_last_status = contextStatus;
+	console.info("[ACM] Generation was deferred by the backend; scheduling maintenance.", contextStatus || "No status payload supplied");
+	if (context_management_required_timer) return;
+	const scheduleRequiredRun = async () => {
+		context_management_required_timer = null;
+		if (context_management_maintenance_in_progress) {
+			console.info("[ACM] Maintenance runner is already active; no duplicate run was started.");
+			return;
+		}
+		if (context_management_poll_in_progress) {
+			context_management_required_timer = setTimeout(() => { void scheduleRequiredRun(); }, 100);
+			return;
+		}
+		try {
+			const sessionId = context_management_get_session_id();
+			let status = contextStatus;
+			if (!status || status.session_id !== sessionId) {
+				status = await context_management_request("GET", "status", null, sessionId);
+			}
+			if (!status || (status.session_id && status.session_id !== sessionId)) {
+				throw new Error("The backend returned maintenance status for a different Lite session");
+			}
+			if (!context_management_supported) {
+				if (context_management_adopt_status_capability(status)) {
+					console.info("[ACM] Backend status confirms protocol support; opening the frontend maintenance gate.");
+				} else if (!(await context_management_check_capabilities())) {
+					throw new Error("Lite has not confirmed Automatic Context Management protocol support. The backend status did not advertise a supported protocol and GET /capabilities did not confirm one.");
+				}
+			}
+			if (!context_management_supported) throw new Error("Automatic Context Management is not marked as supported in Lite; refusing to start maintenance.");
+			console.info("[ACM] Invoking maintenance runner from backend status:", status);
+			await context_management_run(status, true);
+		} catch (error) {
+			console.error("[ACM] Could not start maintenance after the backend's 409 response:", error);
+			msgbox("The backend deferred generation because context maintenance is required, but Lite could not start maintenance. Your original conversation has not been reset. Error: " + String(error.message || error), "Context Maintenance Could Not Start");
+			try { update_submit_button(true); } catch (e) {}
+		}
+	};
+	context_management_required_timer = setTimeout(() => { void scheduleRequiredRun(); }, 0);
+}
+
+async function context_management_startup_recovery() {
+	if (!context_management_backend_available() || context_management_startup_recovery_running) return;
+	context_management_startup_recovery_running = true;
+	try {
+		await context_management_check_capabilities();
+		if (!context_management_supported) return;
+
+		// If a completed rollover was interrupted after reset, resume dispatch
+		// from the new session's compacted Memory using the stored one-shot key.
+		const sid = context_management_get_session_id();
+		const resumeKey = context_management_resume_prompt_key_prefix + sid;
+		const resumePrompt = await indexeddb_load(resumeKey, null);
+		if (typeof resumePrompt === "string" && resumePrompt) {
+			await indexeddb_save(resumeKey, "", true);
+			setTimeout(() => submit_generation(resumePrompt), 500);
+			return;
+		}
+
+		let pendingOld = null;
+		try { pendingOld = sessionStorage.getItem("koboldcpp_context_pending_old_session"); } catch (e) {}
+		if (pendingOld) {
+			context_management_session_id = pendingOld;
+			const meta = await context_management_load_pending(pendingOld);
+			if (meta) {
+				const status = await context_management_request("GET", "status", null, pendingOld);
+				context_management_run(status, !!meta.resume_required);
+				return;
+			}
+		}
+		const currentSession = context_management_get_session_id();
+		const meta = await context_management_load_pending(currentSession);
+		if (meta) {
+			const status = await context_management_request("GET", "status", null, currentSession);
+			context_management_run(status, !!meta.resume_required);
+			return;
+		}
+		await context_management_sync_config();
+		context_management_poll(false);
+	} catch (error) {
+		console.warn("Context-management startup recovery was not completed; no session data was reset.", error);
+	} finally {
+		context_management_startup_recovery_running = false;
+	}
+}
+
 	function get_kobold_header()
 	{
 		let header = {'Content-Type': 'application/json'};
+		if (custom_kobold_endpoint !== "") header["X-KoboldCpp-Keepalive"] = "true";
 		if(custom_kobold_key!="")
 		{
 			header['Authorization'] = 'Bearer ' + custom_kobold_key;
@@ -7487,6 +8581,15 @@ Current version indicated by LITEVER below.
 		else if(document.getElementById("customkoboldkey").value!="")
 		{
 			header['Authorization'] = 'Bearer ' + document.getElementById("customkoboldkey").value;
+		}
+		if (context_management_backend_available())
+		{
+			header["X-KoboldCpp-Session-ID"] = context_management_get_session_id();
+			header["X-KoboldCpp-Context-Management"] = localsettings.context_management_enabled ? "1" : "0";
+			header["X-KoboldCpp-Context-Normal-Threshold"] = String(localsettings.context_management_normal_threshold || 60);
+			header["X-KoboldCpp-Context-Critical-Threshold"] = String(localsettings.context_management_critical_threshold || 80);
+			header["X-KoboldCpp-Context-Reserve"] = String(localsettings.context_management_reserve_percent || 20);
+			header["X-KoboldCpp-Context-Continuation"] = context_management_turn_continuation ? "1" : "0";
 		}
 		return header;
 	}
@@ -7551,6 +8654,7 @@ Current version indicated by LITEVER below.
 	}
 	function kobold_api_sync_req(sub_endpt,submit_payload,trackedgenid)
 	{
+		const requestSessionContext = context_management_capture_session_context();
 		let reqOpt = {
 		method: 'POST', // or 'PUT'
 		headers: get_kobold_header(),
@@ -7563,7 +8667,12 @@ Current version indicated by LITEVER below.
 		fetch(sub_endpt, reqOpt)
 		.then((response) => response.json())
 		.then((data) => {
+			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.log("sync kobold_api_stream response: " + JSON.stringify(data));
+			if (data && data.code === "context_maintenance_required" && localsettings.context_management_enabled) {
+				context_management_handle_required(data.context_status || null);
+				return;
+			}
 			if (custom_kobold_endpoint != "" && data && data.results != null && data.results.length > 0) {
 				let sync_response = data.results[0].text;
 				if (data.results[0].finish_reason == "stop") {
@@ -7599,6 +8708,7 @@ Current version indicated by LITEVER below.
 		})
 		.catch((error) =>
 		{
+			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.error('Error:', error);
 			if(error.name!="AbortError") //aborts are silent
 			{
@@ -7621,6 +8731,7 @@ Current version indicated by LITEVER below.
 	}
 	function kobold_api_stream_sse(sub_endpt,submit_payload)
 	{
+		const requestSessionContext = context_management_capture_session_context();
 		synchro_pending_stream = "";
 		let reqOpt =
 		{method: 'POST',
@@ -7632,18 +8743,26 @@ Current version indicated by LITEVER below.
 		}
 		fetch(sub_endpt, reqOpt)
 		.then(x => {
+			if (!context_management_session_context_is_current(requestSessionContext)) { try { if (x.body) x.body.cancel(); } catch (e) {} return null; }
 			if(x.ok)
 			{
 				return x;
 			}
 			return x.text().then(errorBody => {
+				let errorPayload = null;
+				try { errorPayload = JSON.parse(errorBody); } catch (e) {}
+				if (errorPayload && errorPayload.code === "context_maintenance_required" && localsettings.context_management_enabled) {
+					context_management_handle_required(errorPayload.context_status || null);
+					const maintenanceError = new Error("Context maintenance is required before generation can continue.");
+					maintenanceError.contextMaintenance = true;
+					throw maintenanceError;
+				}
 				throw new Error(`Error occurred while SSE streaming: ${x.statusText} - ${errorBody}`);
-			}).catch(bodyReadError => {
-				throw new Error(`${bodyReadError}`);
 			});
 
 		})
 		.then(resp => {
+			if (!resp || !context_management_session_context_is_current(requestSessionContext)) return;
 			resp.body
 			.pipeThrough(new TextDecoderStream())
 			.pipeThrough(new TransformStream({
@@ -7665,6 +8784,7 @@ Current version indicated by LITEVER below.
 			}))
 			.pipeTo(new WritableStream({
 				write(chunk) {
+					if (!context_management_session_context_is_current(requestSessionContext)) return;
 					let was_empty = (synchro_pending_stream=="");
 					//cut stream if aborted
 					if(pending_response_id && pending_response_id != "-1" && pending_response_id != "")
@@ -7693,6 +8813,7 @@ Current version indicated by LITEVER below.
 					}
 				},
 				close() { //end of stream
+					if (!context_management_session_context_is_current(requestSessionContext)) return;
 
 					let finish_actions = function()
 					{
@@ -7734,6 +8855,7 @@ Current version indicated by LITEVER below.
 								finish_actions();
 							})
 							.catch((error) => {
+								if (!context_management_session_context_is_current(requestSessionContext)) return;
 								console.error('Error:', error);
 								finish_actions();
 							});
@@ -7758,7 +8880,13 @@ Current version indicated by LITEVER below.
 			}));
 		})
 		.catch((error) => {
+			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.error('Error:', error);
+			if (error && error.contextMaintenance) {
+				clear_poll_flags();
+				render_gametext();
+				return;
+			}
 			if(error.name!="AbortError") //aborts are silent. slightly diff logic
 			{
 				flush_streaming_text();
@@ -7859,6 +8987,7 @@ Current version indicated by LITEVER below.
 	}
 	function oai_api_sync_req(targetep,oai_payload,oaiheaders)
 	{
+		const requestSessionContext = context_management_capture_session_context();
 		fetch(targetep, {
 			method: 'POST',
 			headers: oaiheaders,
@@ -7867,7 +8996,12 @@ Current version indicated by LITEVER below.
 		})
 		.then((response) => response.json())
 		.then((data) => {
+			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.log("sync finished response: " + JSON.stringify(data));
+			if (data && data.code === "context_maintenance_required" && localsettings.context_management_enabled) {
+				context_management_handle_required(data.context_status || null);
+				return;
+			}
 			last_response_obj = JSON.parse(JSON.stringify(data));
 			if(Array.isArray(data.output))
 			{
@@ -7989,6 +9123,7 @@ Current version indicated by LITEVER below.
 			}
 		})
 		.catch((error) => {
+			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.error('Error:', error);
 			clear_poll_flags();
 			render_gametext();
@@ -7998,6 +9133,7 @@ Current version indicated by LITEVER below.
 	}
 	function oai_api_stream_sse(sub_endpt,submit_payload,submit_headers)
 	{
+		const requestSessionContext = context_management_capture_session_context();
 		synchro_pending_stream = "";
 		streaming_was_thinking = false;
 		let logprobs_content_arr = [];
@@ -8056,20 +9192,26 @@ Current version indicated by LITEVER below.
 		let cached_stop_seq = get_stop_sequences();
 		fetch(sub_endpt, reqOpt)
 		.then(x => {
+			if (!context_management_session_context_is_current(requestSessionContext)) { try { if (x.body) x.body.cancel(); } catch (e) {} return null; }
 			if(x.ok)
 			{
 				return x;
 			}else{
 				return x.text().then(errdat => {
-					throw new Error('Error while SSE streaming: ' + errdat);
-					return null;
-				}).catch(err => {
-					throw new Error('Error while SSE streaming: ' + (x.statusText) + '\n' + err);
-					return null;
+					let errorPayload = null;
+					try { errorPayload = JSON.parse(errdat); } catch (e) {}
+					if (errorPayload && errorPayload.code === "context_maintenance_required" && localsettings.context_management_enabled) {
+						context_management_handle_required(errorPayload.context_status || null);
+						const maintenanceError = new Error("Context maintenance is required before generation can continue.");
+						maintenanceError.contextMaintenance = true;
+						throw maintenanceError;
+					}
+					throw new Error('Error while SSE streaming: ' + x.statusText + ' - ' + errdat);
 				});
 			}
 		})
 		.then(resp => {
+			if (!resp || !context_management_session_context_is_current(requestSessionContext)) return;
 			resp.body
 			.pipeThrough(new TextDecoderStream())
 			.pipeThrough(new TransformStream({
@@ -8102,6 +9244,7 @@ Current version indicated by LITEVER below.
 			}))
 			.pipeTo(new WritableStream({
 				write(chunk) {
+					if (!context_management_session_context_is_current(requestSessionContext)) return;
 					let was_empty = (synchro_pending_stream=="");
 					//cut stream if aborted
 					if(pending_response_id && pending_response_id != "-1" && pending_response_id != "")
@@ -8374,6 +9517,7 @@ Current version indicated by LITEVER below.
 					}
 				},
 				close() { //end of stream
+					if (!context_management_session_context_is_current(requestSessionContext)) return;
 					if(responses_stream_active)
 					{
 						finish_responses_stream();
@@ -8444,7 +9588,13 @@ Current version indicated by LITEVER below.
 			}));
 		})
 		.catch((error) => {
+			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.error('Error:', error);
+			if (error && error.contextMaintenance) {
+				// The 409 is an intentional deferral. The ACM handler has already
+				// cleared transient generation flags and queued maintenance.
+				return;
+			}
 			if(error.name!="AbortError") //aborts are silent. slightly diff logic
 			{
 				flush_streaming_text();
@@ -9732,56 +10882,826 @@ Current version indicated by LITEVER below.
 	var mcp_req_id = 0;
 	var pending_cached_mcp_tools = {};
 	var pending_disabled_mcp_tools = []; //array of strings
-	function MCPGetAllowedTools()
-	{
-		let allowedtools = [];
-		for(key in localsettings.cached_mcp_tools)
-		{
-			let currarr = localsettings.cached_mcp_tools[key].tools;
-			for(let i=0;i<currarr.length;++i)
-			{
-				if(!localsettings.disabled_mcp_tools.includes(currarr[i].function.name))
-				{
-					allowedtools.push(currarr[i]);
+/*
+ * ACM — standalone MCP tool catalog cache for KoboldAI Lite.
+ *
+ * The catalog is stored in a dedicated IndexedDB key, separate from the chat,
+ * conversation continuity ledger, and compacted Memory. It contains tool schemas
+ * and non-secret provider identity only; credentials remain in the existing
+ * provider settings object and are reattached at runtime.
+ *
+ * Discovery policy:
+ *   - Empty/new provider cache: discover only when a required capability lookup misses cache.
+ *   - Normal generation and ACM rollover: use cached definitions; no tools/list.
+ *   - User presses Connect / Refresh All: explicit full refresh.
+ *   - Model calls the local resolver because a required tool is missing: search
+ *     cache first, then refresh only the relevant provider(s), at most once for
+ *     the same missing query and catalog revision.
+ *   - Cached tool gets an explicit unknown-tool error: refresh that provider,
+ *     never replay the potentially side-effecting call automatically.
+ */
+const MCP_CATALOG_STORAGE_KEY = "mcp_tool_catalog";
+const MCP_CATALOG_LEGACY_STORAGE_KEY = "mcp_tool_catalog_v8";
+const MCP_CATALOG_SCHEMA_FORMAT = 1;
+const MCP_CATALOG_RESOLVER_NAME = "koboldai_internal_mcp_catalog_resolve";
+// Keep schemas out of prompt payloads when a provider catalog is unusually
+// large. Small catalogs remain fully exposed; large catalogs are relevance-
+// filtered against the current prompt, with the local resolver always present.
+const MCP_CATALOG_MAX_EXPOSED_TOOLS_DEFAULT = 32;
+const MCP_CATALOG_MAX_SCHEMA_CHARS_DEFAULT = 40000;
+const MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT = 12000;
+var mcp_tool_catalog_data = null;
+var mcp_tool_catalog_loaded = false;
+var mcp_tool_catalog_load_promise = null;
+var mcp_tool_catalog_hydrated = false;
+var mcp_tool_catalog_hydrate_promise = null;
+var mcp_tool_catalog_write = Promise.resolve();
+var mcp_tool_catalog_last_error = "";
+
+function MCPToolCatalogSettingNumber(name, fallback, minimum, maximum) {
+	const raw = Number(localsettings && localsettings[name]);
+	if (!Number.isFinite(raw)) return fallback;
+	return Math.max(minimum, Math.min(maximum, Math.floor(raw)));
+}
+function MCPToolCatalogEnabled() {
+	return !!(localsettings && localsettings.mcp_tool_catalog_enabled !== false);
+}
+function MCPToolCatalogAutoDiscoverEnabled() {
+	return MCPToolCatalogEnabled() && !!(localsettings && localsettings.mcp_tool_catalog_discover_missing !== false);
+}
+function MCPToolCatalogUpdateSettingsUI() {
+	const enabled = !!document.getElementById("mcp_tool_catalog_enabled")?.checked;
+	for (const id of ["mcp_tool_catalog_discover_missing", "mcp_tool_catalog_max_exposed_tools", "mcp_tool_catalog_max_schema_chars", "mcp_tool_catalog_task_text_chars", "mcp_tool_catalog_max_discovery_pages"]) {
+		const control = document.getElementById(id);
+		if (control) control.disabled = !enabled;
+	}
+	MCPToolCatalogRenderSettingsStatus();
+}
+function MCPToolCatalogRenderSettingsStatus() {
+	const target = document.getElementById("mcp_tool_catalog_status");
+	if (!target) return;
+	const status = MCPToolCatalogStatus();
+	const state = status.enabled ? "Enabled" : "Disabled (legacy settings cache remains available)";
+	const detail = status.provider_count + " providers · " + status.tool_count + " cached tools";
+	target.textContent = "Persistent catalog: " + state + " · " + detail + (status.cache_error ? " · Cache warning: " + status.cache_error : "");
+}
+
+function MCPToolCatalogClone(value) {
+	return value == null ? value : JSON.parse(JSON.stringify(value));
+}
+
+function MCPToolCatalogProviderIdentity(url) {
+	if (url === "custom_tools") return "custom_tools";
+	try {
+		const parsed = new URL(String(url));
+		parsed.username = "";
+		parsed.password = "";
+		parsed.hash = "";
+		// Keep non-secret query parameters because they can distinguish tenants or
+		// MCP endpoints; exclude common credential-bearing parameter names.
+		const safeParams = [...parsed.searchParams.entries()]
+			.filter(([key]) => !/(?:api[_-]?key|token|secret|auth|password|credential|signature|sig)/i.test(key))
+			.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+		parsed.search = "";
+		for (const [key, value] of safeParams) parsed.searchParams.append(key, value);
+		return (parsed.origin + parsed.pathname + parsed.search).replace(/\/+$/, "");
+	} catch (e) {
+		return String(url || "").split(/[?#]/, 1)[0].trim().replace(/\/+$/, "");
+	}
+}
+
+function MCPToolCatalogHash(value) {
+	// FNV-1a 32-bit, used only for stable local identifiers/aliases, not security.
+	let hash = 0x811c9dc5;
+	const text = String(value || "");
+	for (let i = 0; i < text.length; ++i) {
+		hash ^= text.charCodeAt(i);
+		hash = Math.imul(hash, 0x01000193);
+	}
+	return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+function MCPToolCatalogProviderId(url) {
+	return "mcp_" + MCPToolCatalogHash(MCPToolCatalogProviderIdentity(url));
+}
+
+function MCPToolCatalogToolOriginalName(tool) {
+	return String((tool && tool._mcp && tool._mcp.original_name) || (tool && tool.function && tool.function.name) || "");
+}
+
+function MCPToolCatalogSanitizeToolForCatalog(tool) {
+	const clone = MCPToolCatalogClone(tool || {});
+	if (!clone || typeof clone !== "object" || !clone.function) return null;
+	// Preserve input/output JSON Schemas exactly: a schema can legitimately
+	// define a user-supplied parameter named api_key/password, which is not the
+	// provider's own credential. Strip secrets only from provider-side metadata.
+	function stripMetadata(value) {
+		if (Array.isArray(value)) return value.map(stripMetadata);
+		if (typeof value === "string" && /^https?:\/\//i.test(value)) {
+			try {
+				const url = new URL(value);
+				url.username = ""; url.password = ""; url.hash = "";
+				for (const key of [...url.searchParams.keys()]) {
+					if (/(?:api[_-]?key|token|secret|auth|password|credential|signature|sig)/i.test(key)) url.searchParams.delete(key);
 				}
+				return url.toString();
+			} catch (e) { return value; }
+		}
+		if (!value || typeof value !== "object") return value;
+		const out = {};
+		for (const [key, nested] of Object.entries(value)) {
+			if (/(?:api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|secret|credential|cookie|bearer)/i.test(key)) continue;
+			out[key] = stripMetadata(nested);
+		}
+		return out;
+	}
+	const mcp = clone._mcp || {};
+	return {
+		type: clone.type || "function",
+		function: MCPToolCatalogClone(clone.function),
+		_mcp: {
+			original_name: String(mcp.original_name || clone.function.name || ""),
+			title: String(mcp.title || ""),
+			input_schema: MCPToolCatalogClone(mcp.input_schema || clone.function.parameters || { type: "object", properties: {} }),
+			output_schema: MCPToolCatalogClone(mcp.output_schema || null),
+			annotations: stripMetadata(mcp.annotations || {}),
+			meta: stripMetadata(mcp.meta || {})
+		}
+	};
+}
+
+function MCPToolCatalogSignature(providers) {
+	const parts = [];
+	const configured = (typeof parseMcpUrls === "function") ? (parseMcpUrls() || {}) : {};
+	const all = new Map(Object.entries(providers || {}));
+	// Include newly configured but not-yet-cached providers so a previous
+	// negative lookup cannot suppress the one discovery needed for a new server.
+	for (const [url, config] of Object.entries(configured)) if (!all.has(url)) all.set(url, { tools: [], discovery_status: "unscanned", last_discovered_at: 0, apikey: config && config.apikey || null });
+	for (const [url, entry] of [...all.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+		const toolNames = (Array.isArray(entry.tools) ? entry.tools : []).map(MCPToolCatalogToolOriginalName).sort().join(",");
+		parts.push(MCPToolCatalogProviderId(url) + ":" + String(entry.last_discovered_at || 0) + ":" + String(entry.discovery_status || "unscanned") + ":" + MCPToolCatalogHash(toolNames));
+	}
+	return MCPToolCatalogHash(parts.join("|"));
+}
+
+function MCPToolCatalogCurrentProviders() {
+	if (typeof localsettings !== "undefined" && localsettings.cached_mcp_tools && Object.keys(localsettings.cached_mcp_tools).length) {
+		return localsettings.cached_mcp_tools;
+	}
+	return pending_cached_mcp_tools || {};
+}
+
+function MCPToolCatalogSaveCatalog(providers, options) {
+	options = options || {};
+	if (!MCPToolCatalogEnabled() && options.force !== true) return Promise.resolve({ disabled: true, providers: {} });
+	const source = providers || MCPToolCatalogCurrentProviders();
+	const safeProviders = {};
+	for (const [url, entry] of Object.entries(source)) {
+		const identity = MCPToolCatalogProviderIdentity(url);
+		const providerId = MCPToolCatalogProviderId(url);
+		safeProviders[providerId] = {
+			provider_id: providerId,
+			server_identity: identity,
+			discovery_status: String(entry.discovery_status || (Array.isArray(entry.tools) ? "complete" : "unscanned")),
+			last_discovered_at: Number(entry.last_discovered_at || 0),
+			last_error: String(entry.last_error || ""),
+			tools: Array.isArray(entry.tools) ? entry.tools.map(MCPToolCatalogSanitizeToolForCatalog).filter(Boolean) : []
+		};
+	}
+	const payload = {
+		schema_version: MCP_CATALOG_SCHEMA_FORMAT,
+		catalog_revision: Number((mcp_tool_catalog_data && mcp_tool_catalog_data.catalog_revision) || 0) + 1,
+		updated_at: Date.now(),
+		providers: safeProviders,
+		missing_lookups: (mcp_tool_catalog_data && mcp_tool_catalog_data.missing_lookups) || {}
+	};
+	const serialized = JSON.stringify(payload);
+	// Keep the queue usable after an individual failed write. The caller of the
+	// failed operation still receives its rejection, but later explicit refreshes
+	// or provider updates must be allowed to retry persistence.
+	const operation = mcp_tool_catalog_write.catch(() => undefined).then(async () => {
+		await indexeddb_save(MCP_CATALOG_STORAGE_KEY, serialized, true);
+		const readback = await indexeddb_load(MCP_CATALOG_STORAGE_KEY, null);
+		if (readback !== serialized) throw new Error("MCP tool catalog failed IndexedDB read-back verification.");
+		mcp_tool_catalog_data = payload;
+		mcp_tool_catalog_loaded = true;
+		mcp_tool_catalog_last_error = "";
+		return payload;
+	});
+	mcp_tool_catalog_write = operation.catch(error => {
+		mcp_tool_catalog_last_error = error && error.message ? error.message : String(error);
+		console.error("[MCP Catalog] Could not persist the independent tool catalog:", error);
+		// Resolve the queue tail so a later save can recover. Do not resolve the
+		// operation returned to this caller: this caller must still see failure.
+		return undefined;
+	});
+	return operation;
+}
+
+async function MCPToolCatalogLoadCatalog() {
+	if (mcp_tool_catalog_loaded) return mcp_tool_catalog_data;
+	if (mcp_tool_catalog_load_promise) return mcp_tool_catalog_load_promise;
+	mcp_tool_catalog_load_promise = (async () => {
+		let raw = await indexeddb_load(MCP_CATALOG_STORAGE_KEY, null);
+		let migratedLegacyKey = false;
+		if (!(typeof raw === "string" && raw)) {
+			raw = await indexeddb_load(MCP_CATALOG_LEGACY_STORAGE_KEY, null);
+			migratedLegacyKey = typeof raw === "string" && !!raw;
+		}
+		if (typeof raw === "string" && raw) {
+			let parsed = null;
+			try { parsed = JSON.parse(raw); }
+			catch (error) { throw new Error("MCP tool catalog cache is corrupt; explicit Connect / Refresh All can rebuild it."); }
+			if (!parsed || parsed.schema_version !== MCP_CATALOG_SCHEMA_FORMAT || !parsed.providers || typeof parsed.providers !== "object") {
+				throw new Error("Unsupported MCP tool catalog cache schema; use explicit Connect / Refresh All to rebuild it.");
+			}
+			mcp_tool_catalog_data = parsed;
+			if (migratedLegacyKey) {
+				await indexeddb_save(MCP_CATALOG_STORAGE_KEY, raw, true);
+				const migrated = await indexeddb_load(MCP_CATALOG_STORAGE_KEY, null);
+				if (migrated !== raw) throw new Error("MCP tool catalog migration failed IndexedDB read-back verification.");
+			}
+		} else {
+			mcp_tool_catalog_data = { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, updated_at: 0, providers: {}, missing_lookups: {} };
+		}
+		mcp_tool_catalog_loaded = true;
+		return mcp_tool_catalog_data;
+	})().catch(error => {
+		mcp_tool_catalog_last_error = error && error.message ? error.message : String(error);
+		throw error;
+	}).finally(() => { mcp_tool_catalog_load_promise = null; });
+	return mcp_tool_catalog_load_promise;
+}
+
+function MCPToolCatalogRebuildToolAliases(providers, previousProviders, disabledNames) {
+	const map = providers || {};
+	const previous = previousProviders || {};
+	const disabled = Array.isArray(disabledNames) ? disabledNames : [];
+	const previouslyDisabled = new Set();
+	for (const [url, entry] of Object.entries(previous)) {
+		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
+			const original = MCPToolCatalogToolOriginalName(tool);
+			if (original && disabled.includes(tool.function && tool.function.name)) {
+				previouslyDisabled.add(MCPToolCatalogProviderId(url) + "::" + original);
 			}
 		}
+	}
+	const counts = {};
+	for (const [url, entry] of Object.entries(map)) {
+		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
+			const original = MCPToolCatalogToolOriginalName(tool);
+			if (!original) continue;
+			const key = original.toLowerCase();
+			counts[key] = (counts[key] || 0) + 1;
+		}
+	}
+	const newDisabled = [];
+	const aliases = new Set();
+	for (const [url, entry] of Object.entries(map)) {
+		if (!entry || !Array.isArray(entry.tools)) continue;
+		const providerId = MCPToolCatalogProviderId(url);
+		const identity = MCPToolCatalogProviderIdentity(url);
+		for (const tool of entry.tools) {
+			if (!tool || !tool.function) continue;
+			const original = MCPToolCatalogToolOriginalName(tool);
+			if (!original) continue;
+			let alias = original;
+			if ((counts[original.toLowerCase()] || 0) > 1 || !/^[A-Za-z0-9_-]{1,64}$/.test(original)) {
+				const clean = original.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[_-]+/, "").slice(0, 26) || "tool";
+				alias = "mcp_" + MCPToolCatalogHash(identity) + "_" + clean + "_" + MCPToolCatalogHash(providerId + "::" + original).slice(0, 6);
+				alias = alias.slice(0, 64);
+			}
+			if (aliases.has(alias)) {
+				alias = ("mcp_" + MCPToolCatalogHash(identity + original + aliases.size) + "_" + original.replace(/[^A-Za-z0-9_-]+/g, "_")).slice(0, 64);
+			}
+			if (aliases.has(alias)) throw new Error("Could not create a unique MCP tool alias for " + providerId + "::" + original);
+			aliases.add(alias);
+			tool.function.name = alias;
+			tool._mcp = tool._mcp || {};
+			tool._mcp.original_name = original;
+			tool._mcp.provider_id = providerId;
+			tool._mcp.server_identity = identity;
+			if (previouslyDisabled.has(providerId + "::" + original) || disabled.includes(alias)) newDisabled.push(alias);
+		}
+	}
+	return newDisabled;
+}
+
+async function MCPToolCatalogHydrateFromIndexedDB() {
+	if (!MCPToolCatalogEnabled()) {
+		mcp_tool_catalog_hydrated = true;
+		return MCPToolCatalogCurrentProviders();
+	}
+	if (mcp_tool_catalog_hydrated) return MCPToolCatalogCurrentProviders();
+	if (mcp_tool_catalog_hydrate_promise) return mcp_tool_catalog_hydrate_promise;
+	mcp_tool_catalog_hydrate_promise = (async () => {
+		try {
+			const catalog = await MCPToolCatalogLoadCatalog();
+			const configured = (typeof parseMcpUrls === "function") ? parseMcpUrls() : {};
+			const previous = MCPToolCatalogCurrentProviders();
+			const merged = {};
+			for (const [url, config] of Object.entries(configured || {})) {
+				const providerId = MCPToolCatalogProviderId(url);
+				const cached = catalog.providers[providerId];
+				const old = previous[url];
+				if (cached && cached.server_identity === MCPToolCatalogProviderIdentity(url)) {
+					merged[url] = {
+						apikey: config.apikey || null,
+						tools: Array.isArray(cached.tools) ? MCPToolCatalogClone(cached.tools) : [],
+						discovery_status: cached.discovery_status || "unscanned",
+						last_discovered_at: Number(cached.last_discovered_at || 0),
+						last_error: String(cached.last_error || "")
+					};
+				} else if (old) {
+					merged[url] = MCPToolCatalogClone(old);
+					merged[url].apikey = config.apikey || null;
+					merged[url].discovery_status = merged[url].discovery_status || (Array.isArray(merged[url].tools) ? "complete" : "unscanned");
+				} else {
+					merged[url] = { apikey: config.apikey || null, tools: [], discovery_status: "unscanned", last_discovered_at: 0, last_error: "" };
+				}
+			}
+			// Keep custom tools only when they are still explicitly enabled.
+			if (configured && configured.custom_tools && previous.custom_tools && localsettings.custom_tools_AI_enabled) {
+				merged.custom_tools = MCPToolCatalogClone(previous.custom_tools);
+			}
+			const disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools.slice() : [];
+			const newDisabled = MCPToolCatalogRebuildToolAliases(merged, previous, disabled);
+			pending_cached_mcp_tools = merged;
+			localsettings.cached_mcp_tools = MCPToolCatalogClone(merged);
+			localsettings.disabled_mcp_tools = newDisabled;
+			pending_disabled_mcp_tools = newDisabled.slice();
+			if (typeof Render_MCP_Tools === "function") Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools);
+			MCPToolCatalogRenderSettingsStatus();
+			// Migrate a settings-only legacy catalog into the independent IDB store.
+			// A failed mirror write is recorded, but in-memory/settings cache remains usable.
+			try { await MCPToolCatalogSaveCatalog(merged); }
+			catch (error) { console.warn("[MCP Catalog] Using restored settings cache; separate IDB mirror is unavailable:", error); }
+			console.log("[MCP Catalog] Restored cached tool definitions without rediscovery.");
+			return merged;
+		} catch (error) {
+			mcp_tool_catalog_last_error = error && error.message ? error.message : String(error);
+			console.error("[MCP Catalog] Cache restoration failed; existing settings cache remains in use:", error);
+			MCPToolCatalogRenderSettingsStatus();
+			return MCPToolCatalogCurrentProviders();
+		} finally {
+			mcp_tool_catalog_hydrated = true;
+		}
+	})();
+	return mcp_tool_catalog_hydrate_promise;
+}
+
+function MCPToolCatalogHasConfiguredProviders() {
+	try {
+		return typeof parseMcpUrls === "function" && Object.keys(parseMcpUrls() || {}).length > 0;
+	} catch (error) {
+		console.warn("[MCP Catalog] Could not enumerate configured providers:", error);
+		return false;
+	}
+}
+
+function MCPToolCatalogCanResolveCatalog() {
+	return !!(MCPToolCatalogEnabled() && localsettings && localsettings.enable_tool_use && typeof determine_if_can_use_mcp === "function" && determine_if_can_use_mcp() && MCPToolCatalogHasConfiguredProviders());
+}
+function MCPToolCatalogIsProviderCurrentlyConfigured(url) {
+	if (url === "custom_tools") return !!(localsettings && localsettings.custom_tools_AI_enabled);
+	try {
+		const configured = (typeof parseMcpUrls === "function") ? (parseMcpUrls() || {}) : {};
+		return Object.prototype.hasOwnProperty.call(configured, url);
+	} catch (error) {
+		console.warn("[MCP Catalog] Could not validate cached provider configuration:", error);
+		return false;
+	}
+}
+function MCPToolCatalogTaskWords(text) {
+	const stop = new Set(["the", "and", "for", "with", "from", "into", "that", "this", "have", "has", "are", "was", "were", "you", "your", "our", "its", "not", "but", "can", "could", "should", "would", "will", "what", "when", "where", "how", "why", "please", "tool", "tools", "mcp", "use", "using"]);
+	const words = String(text || "").toLowerCase().match(/[a-z0-9_:-]{2,}/g) || [];
+	const expanded = new Set();
+	const synonyms = {
+		persist: ["save", "store", "write", "archive"], save: ["persist", "store", "write"], store: ["persist", "save", "write"],
+		research: ["search", "investigate", "fetch"], investigate: ["research", "search"], search: ["research", "find", "query"],
+		project: ["workspace", "context"], workspace: ["project"], retrieve: ["search", "read", "fetch"],
+		read: ["retrieve", "fetch"], update: ["modify", "edit"], create: ["new", "initialize"]
+	};
+	for (const word of words) {
+		if (word.length < 2 || stop.has(word)) continue;
+		expanded.add(word);
+		for (const synonym of (synonyms[word] || [])) expanded.add(synonym);
+	}
+	return expanded;
+}
+
+function MCPToolCatalogToolRelevance(tool, providerUrl, taskWords, fullText) {
+	if (!taskWords || taskWords.size === 0) return 0;
+	const original = MCPToolCatalogToolOriginalName(tool).toLowerCase();
+	const alias = String(tool && tool.function && tool.function.name || "").toLowerCase();
+	const description = String(tool && tool.function && tool.function.description || "").toLowerCase();
+	const provider = (MCPToolCatalogProviderIdentity(providerUrl) + " " + MCPToolCatalogProviderId(providerUrl)).toLowerCase();
+	const nameText = original + " " + alias;
+	let score = 0;
+	let schemaMatch = false;
+	let providerScore = 0;
+	for (const word of taskWords) {
+		if (nameText.includes(word)) { score += 7 + Math.min(word.length, 8); schemaMatch = true; }
+		if (description.includes(word)) { score += 2 + Math.min(word.length, 6); schemaMatch = true; }
+		if (provider.includes(word)) providerScore += 2;
+	}
+	const phrase = String(fullText || "").toLowerCase().trim();
+	if (phrase.length >= 4 && (description.includes(phrase) || nameText.includes(phrase))) { score += 20; schemaMatch = true; }
+	// Provider identity alone is insufficient: otherwise naming a provider
+	// exposes every tool from a large catalog even when its schema is unrelated.
+	return schemaMatch ? score + providerScore : 0;
+}
+
+function MCPToolCatalogExtractTextFromMessages(messages) {
+	if (!Array.isArray(messages)) return "";
+	const selected = messages.slice(-8);
+	const parts = [];
+	for (const message of selected) {
+		if (!message) continue;
+		const content = message.content;
+		if (typeof content === "string") parts.push(content);
+		else if (Array.isArray(content)) {
+			for (const item of content) if (item && typeof item.text === "string") parts.push(item.text);
+		}
+	}
+	return parts.join("\n").slice(-MCPToolCatalogSettingNumber("mcp_tool_catalog_task_text_chars", MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT, 1000, 50000));
+}
+
+function MCPToolCatalogToolDefinitionsForModel(taskText) {
+	const candidates = [];
+	const disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools : [];
+	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
+		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
+			if (!tool || !tool.function || !tool.function.name || disabled.includes(tool.function.name)) continue;
+			candidates.push({ url, tool, schema: { type: "function", function: MCPToolCatalogClone(tool.function) } });
+		}
+	}
+	// Disabling the independent catalog restores legacy behavior: expose all
+	// configured cached definitions, without IndexedDB hydration or resolver use.
+	if (!MCPToolCatalogEnabled()) return candidates.map(item => item.schema);
+	const maxTools = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_exposed_tools", MCP_CATALOG_MAX_EXPOSED_TOOLS_DEFAULT, 1, 128);
+	const maxSchemaChars = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_schema_chars", MCP_CATALOG_MAX_SCHEMA_CHARS_DEFAULT, 4000, 200000);
+	const taskTextChars = MCPToolCatalogSettingNumber("mcp_tool_catalog_task_text_chars", MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT, 1000, 50000);
+	const totalChars = candidates.reduce((sum, item) => sum + JSON.stringify(item.schema).length, 0);
+	if (candidates.length <= maxTools && totalChars <= maxSchemaChars) {
+		return candidates.map(item => item.schema);
+	}
+	// Large catalogs are relevance-filtered using the newest prompt material.
+	// The local resolver remains available to retrieve any omitted schema from
+	// the cache, without tools/list discovery.
+	const text = String(taskText || "").slice(-taskTextChars);
+	const words = MCPToolCatalogTaskWords(text);
+	if (!words.size) return [];
+	const ranked = candidates.map(item => ({
+		...item,
+		score: MCPToolCatalogToolRelevance(item.tool, item.url, words, text),
+		chars: JSON.stringify(item.schema).length
+	})).filter(item => item.score > 0).sort((a, b) => b.score - a.score || a.chars - b.chars);
+	const output = [];
+	let usedChars = 0;
+	for (const item of ranked) {
+		if (output.length >= maxTools) break;
+		if (usedChars + item.chars > maxSchemaChars) continue;
+		output.push(item.schema);
+		usedChars += item.chars;
+	}
+	return output;
+}
+
+function MCPToolCatalogToolExposureStatus(taskText) {
+	const all = [];
+	const selected = MCPToolCatalogToolDefinitionsForModel(taskText);
+	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
+		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
+			if (tool && tool.function && tool.function.name && !(localsettings.disabled_mcp_tools || []).includes(tool.function.name)) all.push(tool.function.name);
+		}
+	}
+	return { catalog_enabled: MCPToolCatalogEnabled(), cached_enabled_tool_count: all.length, exposed_tool_count: selected.length, max_exposed_tools: MCPToolCatalogSettingNumber("mcp_tool_catalog_max_exposed_tools", MCP_CATALOG_MAX_EXPOSED_TOOLS_DEFAULT, 1, 128), max_schema_chars: MCPToolCatalogSettingNumber("mcp_tool_catalog_max_schema_chars", MCP_CATALOG_MAX_SCHEMA_CHARS_DEFAULT, 4000, 200000), task_text_chars: MCPToolCatalogSettingNumber("mcp_tool_catalog_task_text_chars", MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT, 1000, 50000), selected_tool_names: selected.map(tool => tool.function.name), resolver_available: MCPToolCatalogCanResolveCatalog() };
+}
+
+function MCPToolCatalogSearch(query, providerHint, exactName) {
+	const words = String(query || "").toLowerCase().split(/[^a-z0-9_:-]+/).filter(word => word.length >= 2);
+	const hint = String(providerHint || "").toLowerCase();
+	const output = [];
+	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
+		const identity = MCPToolCatalogProviderIdentity(url);
+		const providerId = MCPToolCatalogProviderId(url);
+		if (hint && !url.toLowerCase().includes(hint) && !identity.toLowerCase().includes(hint) && !providerId.toLowerCase().includes(hint)) continue;
+		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
+			const alias = tool && tool.function ? String(tool.function.name || "") : "";
+			const original = MCPToolCatalogToolOriginalName(tool);
+			const description = tool && tool.function ? String(tool.function.description || "") : "";
+			if (exactName && alias !== exactName && original !== exactName) continue;
+			const haystack = (original + " " + alias + " " + description + " " + identity + " " + providerId).toLowerCase();
+			let score = exactName ? 1000 : 0;
+			for (const word of words) if (haystack.includes(word)) score += Math.max(1, word.length);
+			if (score > 0) output.push({
+				provider_url: url, provider_id: providerId, server_identity: identity,
+				alias, original_name: original, description, score,
+				disabled: Array.isArray(localsettings.disabled_mcp_tools) && localsettings.disabled_mcp_tools.includes(alias),
+				discovery_status: String(entry.discovery_status || "complete")
+			});
+		}
+	}
+	return output.sort((a, b) => b.score - a.score).slice(0, 12);
+}
+
+function MCPToolCatalogConfiguredProviderEntries(providerHint) {
+	const configured = (typeof parseMcpUrls === "function") ? parseMcpUrls() : {};
+	const hint = String(providerHint || "").toLowerCase();
+	let entries = Object.entries(configured || {});
+	if (hint) {
+		entries = entries.filter(([url]) => {
+			const identity = MCPToolCatalogProviderIdentity(url);
+			return String(url).toLowerCase().includes(hint) || identity.toLowerCase().includes(hint) || MCPToolCatalogProviderId(url).toLowerCase().includes(hint);
+		});
+	}
+	return entries;
+}
+
+function MCPToolCatalogRefreshOneProvider(url, config) {
+	if (url === "custom_tools") {
+		const customtools = customtools_sanitize_list(localsettings.custom_tools);
+		const tools = customtools.map(item => ({
+			type: "function",
+			function: filter_obj_by_keys(item, ["name", "description", "parameters"]),
+			_mcp: { original_name: item.name, provider_id: MCPToolCatalogProviderId(url), server_identity: "custom_tools" }
+		}));
+		return Promise.resolve({ ok: true, tools, error: "" });
+	}
+	const apikey = config && config.apikey ? config.apikey : null;
+	const customHeaders = apikey ? { "Authorization": "Bearer " + apikey } : {};
+	let requestUrl = url;
+	if (localsettings.corsproxy_mcp) requestUrl = apply_proxy_url(url, true);
+	return MCPInit(requestUrl, customHeaders).then(client => {
+		if (!client) throw new Error("MCP initialization failed");
+		return MCPToolList(client);
+	}).then(result => {
+		if (!result || result.ok !== true || !Array.isArray(result.tools)) throw new Error((result && result.error) || "MCP tools/list did not return a valid tools array");
+		return { ok: true, tools: result.tools, error: "" };
+	}).catch(error => ({ ok: false, tools: [], error: error && error.message ? error.message : String(error) }));
+}
+
+async function MCPToolCatalogListProviderTools(mcp_client) {
+	if (!mcp_client || typeof mcp_client.request !== "function") throw new Error("MCP initialization returned no usable request client");
+	const collected = new Map();
+	let cursor = null;
+	let pageCount = 0;
+	const maxPages = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_discovery_pages", 100, 1, 500);
+	while (true) {
+		if (++pageCount > maxPages) throw new Error("MCP tools/list pagination exceeded the configured per-provider page limit (" + maxPages + ")");
+		const response = await mcp_client.request("tools/list", cursor ? { cursor } : {});
+		if (!response || !response.result || !Array.isArray(response.result.tools)) {
+			const detail = response && response.error && response.error.message ? response.error.message : "MCP tools/list response did not contain result.tools[]";
+			throw new Error(detail);
+		}
+		for (const tool of response.result.tools) {
+			const name = String(tool && tool.name || "");
+			if (!name) continue;
+			collected.set(name, {
+				type: "function",
+				function: {
+					name,
+					description: String(tool.description || tool.title || ""),
+					parameters: tool.inputSchema || { type: "object", properties: {} }
+				},
+				_mcp: {
+					original_name: name,
+					title: String(tool.title || ""),
+					input_schema: tool.inputSchema || { type: "object", properties: {} },
+					output_schema: tool.outputSchema || null,
+					annotations: tool.annotations || {},
+					meta: tool._meta || {}
+				}
+			});
+		}
+		cursor = response.result.nextCursor || null;
+		if (!cursor) break;
+	}
+	return { ok: true, tools: [...collected.values()], error: "", pages: pageCount };
+}
+
+function MCPToolCatalogIsUnknownToolError(message) {
+	const text = String(message || "");
+	return /\b(?:unknown\s+tool|no\s+such\s+tool|method\s+not\s+found|tool(?:\s+name)?[^\n.]{0,100}\bnot\s+found|tool[^\n.]{0,100}\bdoes\s+not\s+exist)\b/i.test(text);
+}
+
+async function MCPToolCatalogResolveNeededTool(args) {
+	args = args && typeof args === "object" ? args : {};
+	const query = String(args.query || args.capability || args.tool_name || "").trim();
+	const exactName = String(args.tool_name || "").trim();
+	const providerHint = String(args.provider_hint || args.provider || "").trim();
+	const forceRefresh = args.force_refresh === true;
+	if (!query && !exactName) return { ok: false, status: "invalid_request", error: "Supply a tool_name, capability, or descriptive query." };
+
+	// Normal resolution is cache-first. Explicit user/session refresh requests
+	// deliberately bypass this shortcut and rediscover only the requested scope.
+	let matches = MCPToolCatalogSearch(query, providerHint, exactName);
+	if (!forceRefresh && matches.length) {
+		const enabledMatches = matches.filter(match => !match.disabled);
+		if (enabledMatches.length) {
+			return { ok: true, status: "cached_match", refreshed: false, matches: enabledMatches,
+				instruction: "These exact cached tool definitions are included in the next generation request. Call the appropriate tool using its model-visible alias." };
+		}
+		return { ok: false, status: "tool_disabled_by_user", refreshed: false, matches,
+			error: "Matching cached tools are present but disabled by the user's settings. Do not rediscover or invoke them; ask the user to enable the appropriate tool if required." };
+	}
+
+	if (!forceRefresh && !MCPToolCatalogAutoDiscoverEnabled()) {
+		return { ok: false, status: "cache_miss_discovery_disabled", refreshed: false, matches: [],
+			error: "No matching tool exists in the local cache, and automatic discovery of missing tools is disabled in settings. Ask the user to enable it or explicitly refresh the relevant provider." };
+	}
+
+	const signature = MCPToolCatalogSignature(localsettings.cached_mcp_tools || {});
+	const lookupKey = MCPToolCatalogHash((providerHint + "|" + (exactName || query).toLowerCase()).trim());
+	let catalog;
+	try {
+		catalog = await MCPToolCatalogLoadCatalog();
+	} catch (error) {
+		// Existing settings cache and provider configuration remain usable even if
+		// the separate catalog record is corrupt or temporarily unreadable.
+		console.warn("[MCP Catalog] Resolver is using the settings cache after an IDB read error:", error);
+		catalog = mcp_tool_catalog_data || { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, providers: {}, missing_lookups: {} };
+		mcp_tool_catalog_data = catalog;
+	}
+	const prior = catalog.missing_lookups && catalog.missing_lookups[lookupKey];
+	if (!forceRefresh && prior && prior.catalog_signature === signature) {
+		return { ok: false, status: "not_found_cached", refreshed: false, matches: [],
+			error: "No matching tool exists in the cached catalog. A targeted refresh for this request was already attempted; use the explicit Connect / Refresh All control if the provider configuration has changed." };
+	}
+
+	if (!forceRefresh && !providerHint) {
+		const configured = (typeof parseMcpUrls === "function") ? (parseMcpUrls() || {}) : {};
+		const availableProviders = Object.keys(configured).map(url => ({
+			provider_id: MCPToolCatalogProviderId(url),
+			server_identity: MCPToolCatalogProviderIdentity(url)
+		}));
+		return { ok: false, status: "provider_hint_required", refreshed: false, matches: [],
+			available_providers: availableProviders,
+			error: "No matching tool was found in the local catalog. To avoid scanning every MCP server, select one provider using its provider_id or server_identity as provider_hint, then resolve again. Use force_refresh=true without provider_hint only for an explicitly requested full refresh." };
+	}
+	const providers = MCPToolCatalogConfiguredProviderEntries(providerHint);
+	if (!providers.length) return { ok: false, status: providerHint ? "provider_hint_not_found" : "no_providers", refreshed: false, matches: [], error: providerHint ? "No configured MCP provider matches the supplied provider_hint. No discovery was performed." : "No configured MCP providers are available for discovery." };
+	const previous = MCPToolCatalogClone(localsettings.cached_mcp_tools || {});
+	const next = MCPToolCatalogClone(previous);
+	const providerResults = [];
+	for (const [url, config] of providers) {
+		const result = await MCPToolCatalogRefreshOneProvider(url, config);
+		const oldEntry = next[url] || previous[url] || { apikey: config.apikey || null, tools: [] };
+		if (result.ok) {
+			next[url] = {
+				apikey: config.apikey || null,
+				tools: result.tools,
+				discovery_status: "complete",
+				last_discovered_at: Date.now(),
+				last_error: ""
+			};
+		} else {
+			// A failed recheck never destroys a previously working cached schema.
+			next[url] = {
+				...oldEntry,
+				apikey: config.apikey || oldEntry.apikey || null,
+				discovery_status: "failed",
+				last_error: result.error
+			};
+		}
+		providerResults.push({ provider_id: MCPToolCatalogProviderId(url), server_identity: MCPToolCatalogProviderIdentity(url), status: result.ok ? "complete" : "failed", tool_count: result.ok ? result.tools.length : (oldEntry.tools || []).length, error: result.error || "" });
+	}
+	const disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools.slice() : [];
+	const newDisabled = MCPToolCatalogRebuildToolAliases(next, previous, disabled);
+	pending_cached_mcp_tools = next;
+	localsettings.cached_mcp_tools = MCPToolCatalogClone(next);
+	pending_disabled_mcp_tools = newDisabled;
+	localsettings.disabled_mcp_tools = newDisabled.slice();
+	catalog.missing_lookups = catalog.missing_lookups || {};
+	if (forceRefresh) catalog.missing_lookups = {};
+	else if (providerResults.every(item => item.status === "complete")) {
+		catalog.missing_lookups[lookupKey] = { catalog_signature: MCPToolCatalogSignature(next), attempted_at: Date.now() };
+	} else {
+		// A failed provider discovery is not proof that the required tool is
+		// absent. Do not cache a negative result while any scoped provider failed.
+		delete catalog.missing_lookups[lookupKey];
+	}
+	mcp_tool_catalog_data = catalog;
+	let cachePersisted = true;
+	try { await MCPToolCatalogSaveCatalog(next); }
+	catch (error) { cachePersisted = false; mcp_tool_catalog_last_error = error && error.message ? error.message : String(error); }
+	if (typeof Render_MCP_Tools === "function") Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools);
+	matches = MCPToolCatalogSearch(query, providerHint, exactName);
+	const enabledMatches = matches.filter(match => !match.disabled);
+	return {
+		ok: forceRefresh ? providerResults.some(item => item.status === "complete") : enabledMatches.length > 0,
+		status: forceRefresh ? "catalog_refreshed" : (enabledMatches.length > 0 ? "refreshed_match" : (matches.length > 0 ? "tool_disabled_by_user" : (providerResults.some(item => item.status === "failed") ? "discovery_failed" : "not_found_after_refresh"))),
+		refreshed: true,
+		cache_persisted: cachePersisted,
+		provider_results: providerResults,
+		matches: enabledMatches.length > 0 ? enabledMatches : matches,
+		tools: forceRefresh ? MCPToolCatalogToolDefinitionsForModel().map(tool => ({ name: tool.function.name, description: tool.function.description })) : undefined,
+		error: !forceRefresh && enabledMatches.length === 0 && providerResults.some(item => item.status === "failed")
+			? "At least one configured provider could not be discovered. The required capability has not been proven absent; a later needed-tool lookup may retry the failed provider(s)."
+			: "",
+		instruction: forceRefresh
+			? (cachePersisted
+				? "The explicitly requested catalog refresh completed. The refreshed tool definitions are included in the next generation request. No provider operation was executed by this refresh."
+				: "The provider catalogs were refreshed for this session, but the separate IndexedDB cache could not be updated. The refreshed definitions are available for this session only. No provider operation was executed by this refresh.")
+			: (enabledMatches.length > 0
+				? (cachePersisted
+					? "The catalog was refreshed and persisted. The discovered tool schemas are included in the next generation request. Select a matching model-visible alias and invoke the actual tool; do not claim persistence until a real tool result confirms it."
+					: "The catalog was refreshed for this session, but its IndexedDB mirror could not be persisted. The discovered schemas are included in the next generation request. Select a matching alias and invoke the actual tool; do not claim persistence until a real tool result confirms it.")
+				: (matches.length > 0 && exactName
+					? "The requested tool exists but is disabled in user settings. Do not invoke it; ask the user to enable it if required."
+					: "No matching tool was found after a targeted refresh. Do not invent a tool name or simulate execution. Report that the required capability is unavailable in the currently configured providers."))
+	};
+}
+
+function MCPToolCatalogResolverToolDefinition() {
+	return {
+		type: "function",
+		function: {
+			name: MCP_CATALOG_RESOLVER_NAME,
+			description: "Local KoboldAI Lite MCP catalog resolver. Use this when a required MCP capability/tool is missing from the currently exposed definitions, or when the user/session explicitly requests a catalog rescan (then set force_refresh=true). Normal lookup searches the separate persistent catalog first. Do not rediscover tools during ordinary generations or merely after context rollover. Do not call it for tools already exposed. Use this when the current task requires an MCP tool/capability that is not among the exposed provider tools. It searches the separately persisted local tool catalog first without network discovery. Only when no cached match exists does it perform one targeted tools/list refresh of the relevant configured provider(s). It returns actual model-visible tool aliases; those definitions are supplied on the next generation. This resolver does not execute the provider tool and does not claim that any external operation succeeded.",
+			parameters: {
+				type: "object",
+				properties: {
+					query: { type: "string", description: "What capability or operation is needed, e.g. persist research findings in the project context store." },
+					tool_name: { type: "string", description: "Optional exact MCP tool name if known." },
+					provider_hint: { type: "string", description: "Provider scope for targeted discovery after a cache miss; use a provider_id or server_identity returned by the resolver. Omit for cache lookup. Omit with force_refresh=true only when the user/session explicitly requests a full scan." },
+					capability: { type: "string", description: "Optional capability label, such as knowledge.persist." },
+					force_refresh: { type: "boolean", description: "Set true only when the user or session explicitly requests an MCP tool rescan. This bypasses cache-first lookup and refreshes only the provider_hint scope, or all configured providers when no hint is supplied." }
+				},
+				required: ["query"]
+			}
+		}
+	};
+}
+
+function MCPToolCatalogStatus() {
+	const providers = localsettings.cached_mcp_tools || {};
+	const output = Object.entries(providers).map(([url, entry]) => ({
+		provider_id: MCPToolCatalogProviderId(url),
+		server_identity: MCPToolCatalogProviderIdentity(url),
+		discovery_status: entry.discovery_status || "legacy_cached",
+		last_discovered_at: Number(entry.last_discovered_at || 0),
+		tool_count: Array.isArray(entry.tools) ? entry.tools.length : 0,
+		last_error: entry.last_error || ""
+	}));
+	return {
+		enabled: MCPToolCatalogEnabled(),
+		auto_discover_missing: !!(localsettings && localsettings.mcp_tool_catalog_discover_missing !== false),
+		cache_key: MCP_CATALOG_STORAGE_KEY,
+		schema_version: MCP_CATALOG_SCHEMA_FORMAT,
+		periodic_rediscovery: false,
+		max_exposed_tools: MCPToolCatalogSettingNumber("mcp_tool_catalog_max_exposed_tools", MCP_CATALOG_MAX_EXPOSED_TOOLS_DEFAULT, 1, 128),
+		max_schema_chars: MCPToolCatalogSettingNumber("mcp_tool_catalog_max_schema_chars", MCP_CATALOG_MAX_SCHEMA_CHARS_DEFAULT, 4000, 200000),
+		task_text_chars: MCPToolCatalogSettingNumber("mcp_tool_catalog_task_text_chars", MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT, 1000, 50000),
+		max_discovery_pages: MCPToolCatalogSettingNumber("mcp_tool_catalog_max_discovery_pages", 100, 1, 500),
+		provider_count: output.length,
+		tool_count: output.reduce((sum, item) => sum + item.tool_count, 0),
+		providers: output,
+		cache_error: mcp_tool_catalog_last_error
+	};
+}
+
+	function MCPGetAllowedTools(taskText)
+	{
+		let allowedtools = MCPToolCatalogToolDefinitionsForModel(taskText || "");
+		// Expose resolver even for an empty first-run catalog, if MCP providers
+		// are configured and tool use is enabled. This enables on-demand lookup.
+		if (MCPToolCatalogCanResolveCatalog()) allowedtools.push(MCPToolCatalogResolverToolDefinition());
 		return allowedtools;
 	}
 	function MCPToolIsAllowed(toolName)
 	{
-		if(!toolName || !localsettings.cached_mcp_tools || Object.keys(localsettings.cached_mcp_tools).length === 0)
-		{
-			return false;
-		}
-		let tl = MCPGetAllowedTools();
-		for(let i=0;i<tl.length;++i)
-		{
-			if(tl[i].function.name==toolName)
-			{
-				return true;
-			}
-		}
-		return false;
+		if (toolName === MCP_CATALOG_RESOLVER_NAME) return MCPToolCatalogCanResolveCatalog();
+		if (!toolName || !localsettings.cached_mcp_tools || Object.keys(localsettings.cached_mcp_tools).length === 0) return false;
+		if (Array.isArray(localsettings.disabled_mcp_tools) && localsettings.disabled_mcp_tools.includes(toolName)) return false;
+		return MCPToolCatalogGetToolRoute(toolName) !== null;
 	}
-	function GetMCPUrlOfTool(toolName)
+	function MCPToolCatalogGetToolRoute(toolName)
 	{
-		if(!toolName || !localsettings.cached_mcp_tools || Object.keys(localsettings.cached_mcp_tools).length === 0)
-		{
-			return null;
-		}
-		for(key in localsettings.cached_mcp_tools)
-		{
-			let currarr = localsettings.cached_mcp_tools[key].tools;
-			for(let i=0;i<currarr.length;++i)
-			{
-				if(currarr[i].function.name==toolName)
-				{
-					return key;
+		if (!toolName || !localsettings.cached_mcp_tools) return null;
+		for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools)) {
+			if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
+			for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
+				if (tool && tool.function && tool.function.name === toolName) {
+					return {
+						url: url,
+						original_name: MCPToolCatalogToolOriginalName(tool),
+						apikey: entry.apikey || null,
+						tool: tool
+					};
 				}
 			}
 		}
 		return null;
+	}
+	function GetMCPUrlOfTool(toolName)
+	{
+		const route = MCPToolCatalogGetToolRoute(toolName);
+		return route ? route.url : null;
 	}
 	const jsonRPC = {
 		request: function (method, params) {
@@ -9967,27 +11887,7 @@ Current version indicated by LITEVER below.
 	}
 	function MCPToolList(mcp_client)
 	{
-		return mcp_client.listTools().then(function (toolsResult) {
-			console.log(toolsResult);
-			let mcp_tools = [];
-			if(toolsResult && toolsResult.result && toolsResult.result.tools)
-			{
-				//convert to openai tools format
-				let remapped = toolsResult.result.tools.map(tool => ({
-					type: "function",
-					function: {
-					name: tool.name,
-					description: tool.description,
-					parameters: tool.inputSchema
-					}
-				}));
-
-				mcp_tools = remapped;
-			}
-			return mcp_tools;
-		}).catch(error => {
-			return null;
-		});
+		return MCPToolCatalogListProviderTools(mcp_client);
 	}
 	function MCPToolCallInternal(mcp_client, selectedTool, toolArgs) {
 		return new Promise(function(resolve, reject) {
@@ -10019,8 +11919,14 @@ Current version indicated by LITEVER below.
 			});
 		});
 	}
-	function MCPToolCallFinishCurrent(toolcall_obj, callresp)
+	function MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext = null)
 	{
+		if (sessionContext && !context_management_session_context_is_current(sessionContext)) {
+			context_management_active_tool_calls = Math.max(0, context_management_active_tool_calls - 1);
+			console.warn("[ACM] Discarded a tool result from an obsolete session", sessionContext.session_id);
+			return;
+		}
+		context_management_active_tool_calls = Math.max(0, context_management_active_tool_calls - 1);
 		let callresptxt = "";
 		if(!(gametext_arr.length>0 && gametext_arr[gametext_arr.length-1].trim().endsWith("{{[OUTPUT]}}")))
 		{
@@ -10032,27 +11938,32 @@ Current version indicated by LITEVER below.
 			callresptxt += get_instructendplaceholder();
 		}
 		gametext_arr.push(callresptxt);
+		void context_management_record_task_event("tool_result", callresp).catch(error => console.error("[ACM] Tool-result capture failed:", error));
 
 		if(toolcall_obj.tool_calls.length > 1)
 		{
-			MCPToolCall({"tool_calls":toolcall_obj.tool_calls.slice(1)});
+			MCPToolCall({"tool_calls":toolcall_obj.tool_calls.slice(1)}, sessionContext);
 		}
 		else
 		{
 			pending_response_id = "";
 			poll_in_progress = false;
 			show_abort_button(false);
+			context_management_turn_continuation = true;
 			submit_generation(""); //generate final response or new toolcall
 			render_gametext(false,false);
 		}
 	}
-	function MCPToolCall(toolcall_obj)
+	function MCPToolCall(toolcall_obj, sessionContext = null)
 	{
+		if (!sessionContext) sessionContext = context_management_capture_session_context();
+		if (!context_management_session_context_is_current(sessionContext)) { console.warn("[ACM] Refusing tool invocation for obsolete session", sessionContext.session_id); return; }
 		if(!toolcall_obj || !toolcall_obj.tool_calls || toolcall_obj.tool_calls.length==0)
 		{
 			console.log("Error: cannot call tool, toolcall_obj is empty");
 			return;
 		}
+		context_management_active_tool_calls += 1;
 		let toolcall = toolcall_obj.tool_calls[0];
 		let callname = toolcall.function ? toolcall.function.name : "";
 		let callid = toolcall.id;
@@ -10063,66 +11974,78 @@ Current version indicated by LITEVER below.
 			"content": "{\"error\": \"Tool not found\"}"
 		};
 		let callargs = null;
-		try{
-			callargs = JSON.parse(toolcall.function.arguments);
-		}
+		try { callargs = JSON.parse(toolcall.function.arguments); }
 		catch (e) {
 			console.log("Failed to parse tool call!");
-			callresp.content = "{\"error\": \"Invalid tool arguments\"}";
-			MCPToolCallFinishCurrent(toolcall_obj, callresp);
+			callresp.content = JSON.stringify({ error: "Invalid tool arguments" });
+			MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
 			return;
 		}
+
+		// This is a local catalog operation, not an MCP provider tool call.
+		// It checks the separate cache first and performs targeted tools/list only
+		// when the required capability/name is missing.
+		if (callname === MCP_CATALOG_RESOLVER_NAME) {
+			pending_response_id = "toolcall-catalog-" + (Date.now()).toString(36);
+			MCPToolCatalogResolveNeededTool(callargs).then(result => {
+				callresp.content = JSON.stringify(result);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+			}).catch(error => {
+				callresp.content = JSON.stringify({ ok: false, status: "resolver_failed", error: error && error.message ? error.message : String(error) });
+				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+			});
+			return;
+		}
+
+		const route = MCPToolCatalogGetToolRoute(callname);
+		if (!route || !MCPToolIsAllowed(callname)) {
+			// A generated tool name absent from the cache may indicate a missing
+			// provider definition. Refresh only for this explicit missing-tool need.
+			pending_response_id = "toolcall-catalog-miss-" + (Date.now()).toString(36);
+			MCPToolCatalogResolveNeededTool({ query: callname, tool_name: callname }).then(result => {
+				callresp.content = JSON.stringify({
+					...result,
+					message: result.matches && result.matches.length
+						? "The requested tool schema is now in the catalog and will be exposed on the next generation. This function call was not executed; issue a new call using the returned alias."
+						: "The requested tool is not available. No call was executed."
+				});
+				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+			}).catch(error => {
+				callresp.content = JSON.stringify({ ok: false, error: error.message || String(error), executed: false });
+				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+			});
+			return;
+		}
+
+		// Preserve the existing explicit/automatic approval policy.
 		let call_allowed = MCPToolIsAllowed(callname);
 		if(call_allowed)
 		{
-			//show busy while waiting
-			pending_response_id = "toolcall-v1-dummy-id-"+(Math.floor(1000 + Math.random() * 9000)).toString(); //dummy id, autogenerated
-
-			let mcpurl = GetMCPUrlOfTool(callresp.name);
+			pending_response_id = "toolcall-v1-dummy-id-"+(Math.floor(1000 + Math.random() * 9000)).toString();
+			let mcpurl = route.url;
 			let MCPToolCallPromise = null;
-			if(mcpurl==="custom_tools" && localsettings.custom_tools_AI_enabled) //hook in the custom tool
+			if(mcpurl==="custom_tools" && localsettings.custom_tools_AI_enabled)
 			{
-				MCPToolCallPromise = Promise.resolve()
-				.then(() => {
-					// Validate inputs
-					if(!localsettings.cached_mcp_tools || Object.keys(localsettings.cached_mcp_tools).length === 0 || !callresp.name) {
-						throw new Error("tool call invalid parameters");
-					}
-					let customtools = customtools_sanitize_list(localsettings.custom_tools);
-					let idx = customtools.map(tool => tool.name).indexOf(callresp.name);
-					if(idx===-1){
-						throw new Error("Custom tool not found");
-					}
-					// Simulate the tool call in Javascript
+				MCPToolCallPromise = Promise.resolve().then(() => {
+					const customtools = customtools_sanitize_list(localsettings.custom_tools);
+					const idx = customtools.map(tool => tool.name).indexOf(route.original_name);
+					if(idx===-1) throw new Error("Custom tool not found");
 					return TrustedCustomToolCallPromise(customtools[idx],callargs);
-				}).then((result) => {
+				}).then(result => {
 					let restype = typeof(result);
-					if(restype==="string" && result.startsWith("data:image"))
-					{
-						restype = "image_url";
-						result = {url:result};
-					}
-					if(restype==="undefined") //if the function has no return value, we add one
-					{
-						restype = "string";
-						result = "Operation completed successfully";
-					}
-					let content = {type: restype};
-					content[restype] = result;
-					return {"content":[content]};
+					if(restype==="string" && result.startsWith("data:image")) { restype = "image_url"; result = {url:result}; }
+					if(restype==="undefined") { restype = "string"; result = "Operation completed successfully"; }
+					let content = {type:restype}; content[restype] = result;
+					return {content:[content]};
 				});
 			}
 			else
 			{
-				const customHeaders = localsettings.cached_mcp_tools[mcpurl].apikey ?
-				{ 'Authorization': `Bearer ${localsettings.cached_mcp_tools[mcpurl].apikey}` } : {};
-				if(localsettings.corsproxy_mcp)
-				{
-					mcpurl = apply_proxy_url(mcpurl,true);
-				}
-				MCPToolCallPromise = MCPInit(mcpurl, customHeaders)
-				.then(mcp_client => {
-					return MCPToolCallInternal(mcp_client,callresp.name,callargs);
+				const customHeaders = route.apikey ? { "Authorization": "Bearer " + route.apikey } : {};
+				if(localsettings.corsproxy_mcp) mcpurl = apply_proxy_url(mcpurl,true);
+				MCPToolCallPromise = MCPInit(mcpurl, customHeaders).then(client => {
+					if (!client) throw new Error("MCP initialization failed before tool invocation");
+					return MCPToolCallInternal(client, route.original_name, callargs);
 				});
 			}
 			MCPToolCallPromise.then(function (response) {
@@ -10131,23 +12054,41 @@ Current version indicated by LITEVER below.
 					let outitems = [];
 					for(let i=0;i<response.content.length;++i)
 					{
-						let tgt = replaceStringsInObject(response.content[i], "&quot;", "\""); //we must remove existing escaped quotes or things break later
+						let tgt = replaceStringsInObject(response.content[i], "&quot;", "\"");
 						outitems.push(tgt);
 					}
 					callresp.content = mcp_content_has_media(outitems) ? outitems : JSON.stringify(outitems);
 				}
-				console.log(response);
-				MCPToolCallFinishCurrent(toolcall_obj, callresp);
-			}).catch(function (error) {
-				// Handle errors
-				callresp.content = "{\"error\": \"Tool call failed\"}";
-				console.error("MCP ToolCall Error:", error.message);
-				MCPToolCallFinishCurrent(toolcall_obj, callresp);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+			}).catch(async function (error) {
+				const message = error && error.message ? error.message : String(error);
+				if (MCPToolCatalogIsUnknownToolError(message) && MCPToolCatalogAutoDiscoverEnabled()) {
+					const refreshed = await MCPToolCatalogRefreshOneProvider(route.url, { apikey: route.apikey }).catch(refreshError => ({ok:false,error:refreshError.message || String(refreshError)}));
+					if (refreshed && refreshed.ok) {
+						const previous = MCPToolCatalogClone(localsettings.cached_mcp_tools || {});
+						const next = MCPToolCatalogClone(previous);
+						next[route.url] = { apikey: route.apikey, tools: refreshed.tools, discovery_status: "complete", last_discovered_at: Date.now(), last_error: "" };
+						const newDisabled = MCPToolCatalogRebuildToolAliases(next, previous, localsettings.disabled_mcp_tools || []);
+						localsettings.cached_mcp_tools = next; pending_cached_mcp_tools = next;
+						localsettings.disabled_mcp_tools = newDisabled; pending_disabled_mcp_tools = newDisabled;
+						let cachePersisted = true;
+						try { await MCPToolCatalogSaveCatalog(next); }
+						catch (persistError) { cachePersisted = false; console.error("[MCP Catalog] Refreshed provider schema is session-only because IndexedDB persistence failed:", persistError); }
+						callresp.content = JSON.stringify({ error: "The provider rejected the cached tool name. Its catalog was refreshed. The operation was not replayed; use the updated tool definition on the next generation.", catalog_refreshed: true, cache_persisted: cachePersisted, executed: false });
+					} else {
+						callresp.content = JSON.stringify({ error: "The provider rejected the cached tool name and refresh failed. The operation was not replayed.", catalog_refreshed: false, executed: false, refresh_error: refreshed && refreshed.error || "unknown" });
+					}
+				} else if (MCPToolCatalogIsUnknownToolError(message)) {
+					callresp.content = JSON.stringify({ error: "The provider rejected the cached tool name. Automatic schema refresh is disabled in MCP catalog settings. The operation was not replayed.", catalog_refreshed: false, executed: false });
+				} else {
+					callresp.content = JSON.stringify({ error: "Tool call failed", details: message, executed: false });
+				}
+				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
 			});
 		}
 		else
 		{
-			MCPToolCallFinishCurrent(toolcall_obj, callresp);
+			MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
 		}
 	}
 	function parseMcpUrls() {
@@ -10177,76 +12118,87 @@ Current version indicated by LITEVER below.
 		}
 		return servers;
 	}
-	function Fetch_MCP_Tools() //connects to multiple mcp servers, updates the tool list
+	function Fetch_MCP_Tools()
 	{
-		const toolscontainer = document.getElementById("tools_list_container");
-		toolscontainer.innerHTML = "<p>Fetching tools from all servers...</p>";
-		let urlsobj = parseMcpUrls();
-
-		const urls = Object.keys(urlsobj);
-		const fetchPromises = [];
-
-		urls.forEach(url => {
-			if(url==="custom_tools" && localsettings.custom_tools_AI_enabled)
-			{
-				let customtools = customtools_sanitize_list(localsettings.custom_tools);
-				fetchPromises.push({url:url, apikey:null, tools:customtools.map(tool => ({type:"function",function:filter_obj_by_keys(tool,["name","description","parameters"])}))});
-			} else {
-			const customHeaders = urlsobj[url].apikey ?
-				{ 'Authorization': `Bearer ${urlsobj[url].apikey}` } : {};
-
-			let purl = url;
-			if(document.getElementById("corsproxy_mcp").checked) //localsettings.corsproxy_mcp not yet saved
-			{
-				purl = apply_proxy_url(url,true);
+		const toolscontainer = document.getElementById('tools_list_container');
+		toolscontainer.innerHTML = "<p>Refreshing MCP tool catalogs from configured providers...</p>";
+		// Serialize explicit refresh after one-time IndexedDB hydration so a click
+		// during startup cannot overwrite a newer cache with a stale settings view.
+		return MCPToolCatalogHydrateFromIndexedDB().then(() => {
+			const urlsobj = parseMcpUrls();
+			const urls = Object.keys(urlsobj);
+			if (!urls.length) {
+				toolscontainer.innerHTML = "<p>No MCP providers are configured. Add a provider or enable custom tools first.</p>";
+				return { providers: 0, complete: 0, failed: 0 };
 			}
-			let retobj = {url:url, apikey:urlsobj[url].apikey, tools:[]};
-			const fetchPromise = MCPInit(purl, customHeaders)
-				.then(mcp_client => MCPToolList(mcp_client))
-				.then(mcp_result => {
-					if (mcp_result && Array.isArray(mcp_result) && mcp_result.length > 0) {
-						retobj.tools = mcp_result;
-					}
-					return retobj;
-				}).catch(error => {
-					console.error(`Error fetching tools from ${url}:`, error);
-					return retobj;
-				});
-
-			fetchPromises.push(fetchPromise);
-			}
-		});
-
-		// wait till all fetched or failed
-		Promise.all(fetchPromises)
-		.then(results => {
-			pending_cached_mcp_tools = {};
-			let seen_tool_names = {};
-			for(let i=0;i<results.length;++i)
-			{
-				let itm = results[i];
-				itm.tools = itm.tools.filter(tool => {
-					let toolname = tool && tool.function ? tool.function.name : "";
-					if(!toolname || seen_tool_names[toolname.toLowerCase()])
-					{
-						return false;
-					}
-					seen_tool_names[toolname.toLowerCase()] = true;
-					return true;
-				});
-				pending_cached_mcp_tools[itm.url] = {apikey: itm.apikey, tools:itm.tools };
-			}
-			Render_MCP_Tools(pending_cached_mcp_tools,pending_disabled_mcp_tools);
-		})
-		.catch(error => {
-			console.error("An unexpected error occurred during the overall fetch process:", error);
-			toolscontainer.innerHTML = "<p>An unexpected error occurred. Please check the console.</p>";
+			const previous = MCPToolCatalogClone(pending_cached_mcp_tools || localsettings.cached_mcp_tools || {});
+			const fetchPromises = urls.map(async url => {
+				const config = urlsobj[url] || {};
+				const previousEntry = previous[url] || { apikey: config.apikey || null, tools: [] };
+				if (url === "custom_tools" && localsettings.custom_tools_AI_enabled) {
+					const customtools = customtools_sanitize_list(localsettings.custom_tools);
+					return { url, apikey: null, tools: customtools.map(tool => ({
+						type: "function",
+						function: filter_obj_by_keys(tool, ["name", "description", "parameters"]),
+						_mcp: { original_name: tool.name, title: "", input_schema: tool.parameters || {}, output_schema: null, annotations: {}, meta: {} }
+					})), discovery_status: "complete", last_discovered_at: Date.now(), last_error: "" };
+				}
+				const result = await MCPToolCatalogRefreshOneProvider(url, config);
+				if (result.ok) {
+					return { url, apikey: config.apikey || null, tools: result.tools, discovery_status: "complete", last_discovered_at: Date.now(), last_error: "" };
+				}
+				// Failed discovery is not an empty/complete catalog. Preserve any older
+				// working definitions and expose the provider's failed status.
+				return { url, apikey: config.apikey || previousEntry.apikey || null,
+					tools: Array.isArray(previousEntry.tools) ? previousEntry.tools : [],
+					discovery_status: "failed", last_discovered_at: Number(previousEntry.last_discovered_at || 0), last_error: result.error || "MCP discovery failed" };
+			});
+			return Promise.all(fetchPromises).then(async results => {
+				const next = {};
+				for (const item of results) {
+					next[item.url] = {
+						apikey: item.apikey || null,
+						tools: item.tools || [],
+						discovery_status: item.discovery_status,
+						last_discovered_at: item.last_discovered_at || 0,
+						last_error: item.last_error || ""
+					};
+				}
+				const newDisabled = MCPToolCatalogRebuildToolAliases(next, previous, pending_disabled_mcp_tools || localsettings.disabled_mcp_tools || []);
+				pending_cached_mcp_tools = next;
+				pending_disabled_mcp_tools = newDisabled;
+				mcp_tool_catalog_data = mcp_tool_catalog_data || { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, providers: {}, missing_lookups: {} };
+				mcp_tool_catalog_data.missing_lookups = {};
+				let cachePersisted = true;
+				try { await MCPToolCatalogSaveCatalog(next); }
+				catch (error) { cachePersisted = false; console.error("[MCP Catalog] Provider refresh succeeded but cache persistence failed:", error); }
+				Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools);
+				const complete = results.filter(item => item.discovery_status === "complete").length;
+				const failed = results.filter(item => item.discovery_status === "failed").length;
+				console.log("[MCP Catalog] Explicit refresh finished:", { providers: results.length, complete, failed, cachePersisted });
+				MCPToolCatalogRenderSettingsStatus();
+				return { providers: results.length, complete, failed, cache_persisted: cachePersisted };
+			});
+		}).catch(error => {
+			console.error("MCP catalog refresh failed:", error);
+			toolscontainer.innerHTML = "<p>MCP catalog refresh failed. Existing cached tools were not intentionally cleared; check the console.</p>";
+			throw error;
 		});
 	}
 	function Clear_MCP_Tools()
 	{
 		pending_cached_mcp_tools = {};
 		pending_disabled_mcp_tools = [];
+		localsettings.cached_mcp_tools = {};
+		localsettings.disabled_mcp_tools = [];
+		mcp_tool_catalog_data = { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, updated_at: Date.now(), providers: {}, missing_lookups: {} };
+		mcp_tool_catalog_loaded = true;
+		mcp_tool_catalog_hydrated = true;
+		mcp_tool_catalog_hydrate_promise = Promise.resolve({});
+		// Queue the clear behind any in-flight write so an older save cannot
+		// resurrect schemas after the user explicitly clears the catalog.
+		void MCPToolCatalogSaveCatalog({}, { force: true }).then(() => console.log("[MCP Catalog] Explicitly cleared the separate tool catalog cache."))
+			.catch(error => console.error("[MCP Catalog] Could not clear the IndexedDB catalog:", error));
 		Render_MCP_Tools(pending_cached_mcp_tools,pending_disabled_mcp_tools);
 	}
 	function Render_MCP_Tools(mcp_tools,disabled_tools)
@@ -10288,6 +12240,7 @@ Current version indicated by LITEVER below.
 		}
 
 		toolscontainer.innerHTML = finalHtml;
+		MCPToolCatalogRenderSettingsStatus();
 	}
 	function toggle_enabletools()
 	{
@@ -11398,7 +13351,7 @@ Current version indicated by LITEVER below.
 
 	function determine_if_mcp_active()
 	{
-		return (localsettings.enable_tool_use && determine_if_can_use_mcp() && localsettings.cached_mcp_tools && Object.keys(localsettings.cached_mcp_tools).length>0);
+		return MCPToolCatalogCanResolveCatalog();
 	}
 
 	//returns true if the current multimodal setup for some media can be used, otherwise false.
@@ -16563,6 +18516,9 @@ Current version indicated by LITEVER below.
 									koboldcpp_version_obj = data;
 									koboldcpp_version = data.version;
 									console.log("KoboldCpp Detected: " + koboldcpp_version);
+									setTimeout(() => {
+										context_management_startup_recovery().catch(error => console.warn("Context-management endpoint recovery failed:", error));
+									}, 0);
 									document.getElementById("connectstatus").innerHTML = (`<span style='cursor: pointer;' onclick='fetch_koboldcpp_perf()'>KoboldCpp ${koboldcpp_version}</a>`);
 									koboldcpp_has_vision = (data.vision?true:false);
 									koboldcpp_has_audio = (data.audio?true:false);
@@ -18412,6 +20368,10 @@ Current version indicated by LITEVER below.
 		document.getElementById("export_settings").checked = localsettings.export_settings;
 		document.getElementById("show_advanced_load").checked = localsettings.show_advanced_load;
 		document.getElementById("import_tavern_prompt").checked = localsettings.import_tavern_prompt;
+		document.getElementById("context_management_enabled").checked = !!localsettings.context_management_enabled;
+		document.getElementById("context_management_normal_threshold").value = localsettings.context_management_normal_threshold || 60;
+		document.getElementById("context_management_critical_threshold").value = localsettings.context_management_critical_threshold || 80;
+		document.getElementById("context_management_reserve_percent").value = localsettings.context_management_reserve_percent || 20;
 		document.getElementById("invert_colors").checked = localsettings.invert_colors;
 		document.getElementById("colortheme").value = localsettings.colortheme;
 		document.getElementById("sidepanel_mode").checked = localsettings.sidepanel_mode;
@@ -18475,6 +20435,13 @@ Current version indicated by LITEVER below.
 		document.getElementById("second_ep_qty").value = localsettings.second_ep_qty;
 		document.getElementById("second_ep_model").value = localsettings.second_ep_model;
 		document.getElementById("second_ep_url").value = localsettings.second_ep_url;
+		document.getElementById("mcp_tool_catalog_enabled").checked = localsettings.mcp_tool_catalog_enabled !== false;
+		document.getElementById("mcp_tool_catalog_discover_missing").checked = localsettings.mcp_tool_catalog_discover_missing !== false;
+		document.getElementById("mcp_tool_catalog_max_exposed_tools").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_exposed_tools", 32, 1, 128);
+		document.getElementById("mcp_tool_catalog_max_schema_chars").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_schema_chars", 40000, 4000, 200000);
+		document.getElementById("mcp_tool_catalog_task_text_chars").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_task_text_chars", 12000, 1000, 50000);
+		document.getElementById("mcp_tool_catalog_max_discovery_pages").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_discovery_pages", 100, 1, 500);
+		MCPToolCatalogUpdateSettingsUI();
 		document.getElementById("enable_tool_use").checked = localsettings.enable_tool_use;
 		document.getElementById("tools_auto_exec").checked = localsettings.tools_auto_exec;
 		document.getElementById("corsproxy_mcp").checked = localsettings.corsproxy_mcp;
@@ -18483,6 +20450,7 @@ Current version indicated by LITEVER below.
 		pending_cached_mcp_tools = JSON.parse(JSON.stringify(localsettings.cached_mcp_tools));
 		pending_disabled_mcp_tools = JSON.parse(JSON.stringify(localsettings.disabled_mcp_tools));
 		Render_MCP_Tools(pending_cached_mcp_tools,pending_disabled_mcp_tools);
+		void MCPToolCatalogHydrateFromIndexedDB();
 
 		if(is_using_kcpp_with_mirostat())
 		{
@@ -19384,6 +21352,38 @@ Current version indicated by LITEVER below.
 		localsettings.export_settings = (document.getElementById("export_settings").checked ? true : false);
 		localsettings.show_advanced_load = (document.getElementById("show_advanced_load").checked ? true : false);
 		localsettings.import_tavern_prompt = (document.getElementById("import_tavern_prompt").checked ? true : false);
+		const cmNormal = parseInt(document.getElementById("context_management_normal_threshold").value, 10);
+		const cmCritical = parseInt(document.getElementById("context_management_critical_threshold").value, 10);
+		const cmReserve = parseInt(document.getElementById("context_management_reserve_percent").value, 10);
+		if (!Number.isInteger(cmNormal) || cmNormal < 20 || cmNormal > 75 || !Number.isInteger(cmCritical) || cmCritical < cmNormal + 5 || cmCritical > 95 || !Number.isInteger(cmReserve) || cmReserve < 5 || cmReserve > 35 || cmCritical + cmReserve > 100) {
+			msgbox("Invalid automatic context-management settings. Normal threshold must be 20–75%, critical threshold must be at least 5 points higher, no more than 95%, and leave the configured maintenance reserve (critical + reserve <= 100%). Reserve must be 5–35%.", "Invalid Settings");
+			return;
+		}
+		localsettings.context_management_enabled = document.getElementById("context_management_enabled").checked ? true : false;
+		localsettings.context_management_normal_threshold = cmNormal;
+		localsettings.context_management_critical_threshold = cmCritical;
+		localsettings.context_management_reserve_percent = cmReserve;
+		if (context_management_backend_available()) context_management_sync_config().catch(error => console.warn("Context-management settings were not synchronized:", error));
+		const catalogMaxTools = parseInt(document.getElementById("mcp_tool_catalog_max_exposed_tools").value, 10);
+		const catalogMaxSchemaChars = parseInt(document.getElementById("mcp_tool_catalog_max_schema_chars").value, 10);
+		const catalogTaskTextChars = parseInt(document.getElementById("mcp_tool_catalog_task_text_chars").value, 10);
+		const catalogMaxPages = parseInt(document.getElementById("mcp_tool_catalog_max_discovery_pages").value, 10);
+		if (!Number.isInteger(catalogMaxTools) || catalogMaxTools < 1 || catalogMaxTools > 128 || !Number.isInteger(catalogMaxSchemaChars) || catalogMaxSchemaChars < 4000 || catalogMaxSchemaChars > 200000 || !Number.isInteger(catalogTaskTextChars) || catalogTaskTextChars < 1000 || catalogTaskTextChars > 50000 || !Number.isInteger(catalogMaxPages) || catalogMaxPages < 1 || catalogMaxPages > 500) {
+			msgbox("Invalid MCP catalog settings. Tool count must be 1–128, schema budget 4,000–200,000 characters, matching buffer 1,000–50,000 characters, and discovery pages 1–500.", "Invalid Settings");
+			return;
+		}
+		const catalogWasEnabled = MCPToolCatalogEnabled();
+		localsettings.mcp_tool_catalog_enabled = document.getElementById("mcp_tool_catalog_enabled").checked;
+		localsettings.mcp_tool_catalog_discover_missing = document.getElementById("mcp_tool_catalog_discover_missing").checked;
+		localsettings.mcp_tool_catalog_max_exposed_tools = catalogMaxTools;
+		localsettings.mcp_tool_catalog_max_schema_chars = catalogMaxSchemaChars;
+		localsettings.mcp_tool_catalog_task_text_chars = catalogTaskTextChars;
+		localsettings.mcp_tool_catalog_max_discovery_pages = catalogMaxPages;
+		if (!catalogWasEnabled && localsettings.mcp_tool_catalog_enabled) {
+			mcp_tool_catalog_hydrated = false;
+			mcp_tool_catalog_hydrate_promise = null;
+			void MCPToolCatalogHydrateFromIndexedDB();
+		}
 		localsettings.invert_colors = (document.getElementById("invert_colors").checked ? true : false);
 		localsettings.colortheme = parseInt(document.getElementById("colortheme").value);
 		localsettings.sidepanel_mode = (document.getElementById("sidepanel_mode").checked ? true : false);
@@ -19619,6 +21619,10 @@ Current version indicated by LITEVER below.
 			}
 		}
 		localsettings.disabled_mcp_tools = JSON.parse(JSON.stringify(pending_disabled_mcp_tools));
+		void MCPToolCatalogHydrateFromIndexedDB()
+			.then(() => MCPToolCatalogSaveCatalog(localsettings.cached_mcp_tools))
+			.then(() => MCPToolCatalogRenderSettingsStatus())
+			.catch(error => console.error("[MCP Catalog] Settings cache save failed:", error));
 
 		update_genimg_button_visiblility();
 		update_mini_action_toggles_visibility();
@@ -20105,13 +22109,41 @@ Current version indicated by LITEVER below.
 		document.getElementById("newgamecontainer").classList.remove("hidden");
 	}
 
-	function confirm_newgame() {
-		localsettings.new_session_erase_memory = document.getElementById("new_session_erase_memory").checked;
-		hide_popups();
-		restart_new_game(true, !localsettings.new_session_erase_memory);
-		sync_multiplayer(true);
-		update_for_sidepanel();
-		hide_popups();
+	async function confirm_newgame() {
+		if (context_management_session_transition_in_progress) return;
+		if (context_management_maintenance_in_progress || context_management_compaction_operation_active) {
+			msgbox("Context maintenance is running or being recovered. Wait for it to finish before starting a new session. The archive and compaction result must not be abandoned.", "Maintenance In Progress");
+			return;
+		}
+		context_management_session_transition_in_progress = true;
+		try {
+			const oldSessionId = context_management_get_session_id();
+			const pendingMaintenance = await context_management_load_pending(oldSessionId);
+			if (pendingMaintenance) throw new Error("This session has an unfinished or recoverable maintenance transaction. Recover or complete it before starting a new session.");
+			if (context_management_active_tool_calls > 0) throw new Error("An MCP tool operation is still executing. Wait for it to finish before creating a new session.");
+			await context_management_cancel_interactive_generation_for_session_change();
+			localsettings.new_session_erase_memory = document.getElementById("new_session_erase_memory").checked;
+			hide_popups();
+			restart_new_game(true, !localsettings.new_session_erase_memory);
+			context_management_new_session_id();
+			context_management_turn_continuation = false;
+			context_management_pending_user_request = "";
+			context_management_resume_required = false;
+			context_management_pending = false;
+			context_management_last_status = null;
+			context_management_active_task_id = "";
+			context_management_continuity_cache = null;
+			context_management_continuity_session_id = "";
+			context_management_clear_generation_context();
+			sync_multiplayer(true);
+			update_for_sidepanel();
+			hide_popups();
+		} catch (error) {
+			console.error("[ACM] New Session was not started; existing session was preserved:", error);
+			msgbox("New Session was not started. The existing conversation was preserved. " + String(error.message || error), "Session Transition Blocked");
+		} finally {
+			context_management_session_transition_in_progress = false;
+		}
 	}
 	function cancel_newgame()
 	{
@@ -20659,6 +22691,7 @@ Current version indicated by LITEVER below.
 		cancel_websearch();
 		restore_retried_text();
 		pending_response_id = "";
+		context_management_clear_generation_context();
 		poll_in_progress = false;
 		synchro_polled_response = null;
 		synchro_polled_respimg = null;
@@ -20686,6 +22719,8 @@ Current version indicated by LITEVER below.
 	/* split: src/session/new-game.js */
 	function restart_new_game(save = true, keep_memory = false) {
 		++story_session;
+		context_management_generation_epoch += 1;
+		context_management_clear_generation_context();
 		cancel_websearch();
 		tts_is_playing = false;
 		tts_is_processing = false;
@@ -21207,7 +23242,7 @@ Current version indicated by LITEVER below.
 				console.error('Error:', error);
 			});
 		}
-		else if(is_using_kcpp_with_streaming())
+		else if(custom_kobold_endpoint != "")
 		{
 			//if logprobs used, request last
 			if(localsettings.request_logprobs && last_response_obj==null)
@@ -22755,6 +24790,8 @@ Current version indicated by LITEVER below.
 
 	function prepare_submit_generation(onSubmitted = null) //wrap websearch into this
 	{
+		context_management_turn_continuation = false;
+		context_management_capture_pending_user_request(document.getElementById("input_text").value);
 		if(is_corpo_ui() && corpo_editing_turn != -1)
 		{
 			corpo_edit_chunk_save();
@@ -22791,6 +24828,7 @@ Current version indicated by LITEVER below.
 	const submit_generation = asyncRunner(function* (senttext)
 	{
 		warn_unsaved = true;
+		yield MCPToolCatalogHydrateFromIndexedDB();
 		let newgen = senttext;
 		let img_gen_trigger_prompt = "";
 		let doNotGenerate = false;
@@ -23634,9 +25672,9 @@ Current version indicated by LITEVER below.
 				}
 			}
 
-			if((custom_kobold_endpoint != "" && is_using_kcpp_with_streaming()))
+			if(custom_kobold_endpoint != "")
 			{
-				lastcheckgenkey = "KCPP"+(Math.floor(1000 + Math.random() * 9000)).toString();
+				lastcheckgenkey = "KCPP" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 				kai_poll_recoverykey = "";
 				submit_payload.params.genkey = lastcheckgenkey;
 			}else{
@@ -24124,6 +26162,7 @@ Current version indicated by LITEVER below.
 	/* split: src/generation/dispatch.js */
 	function dispatch_submit_generation(submit_payload, input_was_empty) //if input is not empty, always unban eos
 	{
+		context_management_begin_generation_context(submit_payload);
 		console.log(submit_payload);
 
 		start_time_taken(); //timestamp start request
@@ -24189,7 +26228,7 @@ Current version indicated by LITEVER below.
 
 					if(determine_if_mcp_active())
 					{
-						let senttools = MCPGetAllowedTools();
+						let senttools = MCPGetAllowedTools(combinedprompt);
 						if(senttools.length>0)
 						{
 							submit_payload.use_default_badwordsids = false;
@@ -24409,7 +26448,7 @@ Current version indicated by LITEVER below.
 
 					if(determine_if_mcp_active())
 					{
-						let senttools = MCPGetAllowedTools();
+						let senttools = MCPGetAllowedTools(MCPToolCatalogExtractTextFromMessages(oai_payload.messages));
 						if(senttools.length>0)
 						{
 							oai_payload.tools = senttools;
@@ -26268,6 +28307,7 @@ Current version indicated by LITEVER below.
 		if(gentxt!="")
 		{
 			gametext_arr.push(gentxt); //delete last message if retry is hit, since response was added
+			void context_management_record_task_event("assistant_response", gentxt).catch(error => console.error("[ACM] Assistant result capture failed:", error));
 			retry_preserve_last = false;
 		}
 		if(localsettings.beep_notify_mode==1 || localsettings.beep_notify_mode==3)
@@ -26350,6 +28390,8 @@ Current version indicated by LITEVER below.
 				}
 				let tip = `Prompt ${resp.last_input_count} + generated ${resp.last_token_count} tokens (reported by the server for the last request). The oldest text is trimmed once this reaches the context size.`;
 				render_usage(used, tip, maxctx);
+				if (context_management_turn_continuation && !context_management_has_tool_calls(last_response_obj)) context_management_turn_continuation = false;
+				context_management_poll(false);
 			}
 		}).catch((error) => {
 			console.log("Context usage error: " + error);
@@ -27398,6 +29440,7 @@ Current version indicated by LITEVER below.
 						console.log("sync request: handle recv reply");
 						pending_response_id = "";
 						poll_in_progress = false;
+						context_management_clear_generation_context();
 						let resp = normalize_oai_response_content(synchro_polled_response);
 						if(waiting_for_summarycall==0)
 						{
@@ -35025,9 +37068,36 @@ Current version indicated by LITEVER below.
 								class="helptext">Connect to local or remote MCP servers to use tools there. One URL per row, optional API keys separated by commas. Caution: MCP API keys are stored in plaintext in saves!</span></span></div>
 							<textarea class="form-control menuinput_multiline" style="height: 80px;line-height:1.1;margin-bottom: 4px;" id="mcpurls" placeholder="MCP server URLs (e.g. http://localhost:3000/mcp)&#10;One URL per row, optional API keys separated by commas." rows="4"></textarea>
 							<button type="button" id="clear_mcp_btn" class="btn btn-primary push-right" style="width:80px; padding:2px 3px;font-size:12px;" onclick="Clear_MCP_Tools()">Remove All</button>
-							<button type="button" id="connect_mcp_btn" class="btn btn-primary" style="width:80px; padding:2px 3px;font-size:12px; margin: 0px 0px 0px 3px;" onclick="Fetch_MCP_Tools()">Connect All</button>
+							<button type="button" id="connect_mcp_btn" class="btn btn-primary" style="width:126px; padding:2px 3px;font-size:12px; margin: 0px 0px 0px 3px;" onclick="Fetch_MCP_Tools()">Connect / Refresh All</button>
 						</div>
 
+						<div style="font-size:11px;opacity:0.75;margin:3px 0 6px;">Connect / Refresh All performs an explicit provider scan. Normal generations and context rollovers reuse cached schemas; they do not rediscover MCP tools.</div>
+						<h4 style="margin:10px 0 4px;">Persistent MCP Tool Catalog</h4>
+						<div class="settinglabel">
+							<div class="justifyleft">Enable persistent tool catalog <span class="helpicon">?<span class="helptext">Store discovered MCP tool schemas in a separate IndexedDB catalog, independently of chat history. Turning this off pauses the separate IndexedDB catalog but preserves its data, does not disable MCP tool calling, and does not delete provider/tool settings. Lite falls back to its settings-based cached tool list. Re-enable the catalog to reuse the preserved IndexedDB copy.</span></span></div>
+							<input title="Enable Persistent MCP Tool Catalog" type="checkbox" id="mcp_tool_catalog_enabled" class="push-right" onchange="MCPToolCatalogUpdateSettingsUI()">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Discover missing required tools automatically <span class="helpicon">?<span class="helptext">When a task needs a tool absent from the local catalog, allow one targeted tools/list discovery of the selected configured provider. It also controls schema refresh after a provider rejects a cached tool name. Cached matches never trigger discovery. Explicit user/session refresh remains available when this is off.</span></span></div>
+							<input title="Discover Missing MCP Tools Automatically" type="checkbox" id="mcp_tool_catalog_discover_missing" class="push-right">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Maximum cached provider tool schemas per request <span class="helpicon">?<span class="helptext">Upper bound for provider MCP tool schemas exposed to one generation (1–128). The internal local catalog resolver is additional.</span></span></div>
+							<input title="Maximum Exposed MCP Tools" type="number" id="mcp_tool_catalog_max_exposed_tools" class="form-control push-right" min="1" max="128" step="1" style="max-width:90px">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Combined provider schema budget (characters) <span class="helpicon">?<span class="helptext">Maximum serialized character count for provider schemas included in one generation request (4,000–200,000). The internal local resolver is not counted.</span></span></div>
+							<input title="MCP Tool Schema Character Budget" type="number" id="mcp_tool_catalog_max_schema_chars" class="form-control push-right" min="4000" max="200000" step="1000" style="max-width:110px">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Task text matching buffer (characters) <span class="helpicon">?<span class="helptext">Recent prompt text considered when ranking cached tool schemas for relevance (1,000–50,000).</span></span></div>
+							<input title="MCP Tool Matching Text Buffer" type="number" id="mcp_tool_catalog_task_text_chars" class="form-control push-right" min="1000" max="50000" step="500" style="max-width:110px">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Maximum tools/list pages per provider <span class="helpicon">?<span class="helptext">Safety limit for paginated MCP discovery during an explicit refresh or a targeted cache-miss discovery (1–500).</span></span></div>
+							<input title="Maximum MCP Discovery Pages" type="number" id="mcp_tool_catalog_max_discovery_pages" class="form-control push-right" min="1" max="500" step="1" style="max-width:90px">
+						</div>
+						<div class="settinglabel"><div class="justifyleft" id="mcp_tool_catalog_status" style="font-size:11px;opacity:0.8;">Persistent catalog status unavailable.</div></div>
 						<div id="tools_list_container" class="tools_list_container">
 						</div>
 
@@ -35103,6 +37173,25 @@ Current version indicated by LITEVER below.
 								class="helptext">If enabled, prompts the user to choose what mode to import a character card in. If disabled, automatically picks chat mode.</span></span></div>
 							<input title="Character Card Import Prompt" type="checkbox" id="import_tavern_prompt" class="push-right">
 						</div>
+
+						<h3>Automatic Context Management</h3>
+						<div class="settinglabel">
+							<div class="justifyleft">Enable automatic context maintenance <span class="helpicon">?<span class="helptext">When supported by the connected KoboldCpp server, proactively archive and compact the current session, verify persistence, and continue in a fresh context. Disabled by default.</span></span></div>
+							<input title="Enable Automatic Context Management" type="checkbox" id="context_management_enabled" class="push-right">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Normal maintenance threshold (%) <span class="helpicon">?<span class="helptext">Begin routine maintenance after the current assistant/tool turn finishes. Default: 60%.</span></span></div>
+							<input title="Normal Context Maintenance Threshold" type="number" id="context_management_normal_threshold" class="form-control push-right" min="20" max="75" step="1" style="max-width:90px">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Critical maintenance threshold (%) <span class="helpicon">?<span class="helptext">Escalate maintenance and block new ordinary generations to protect the maintenance reserve. Must be at least 5 percentage points above the normal threshold and leave room for the maintenance reserve. Default: 80%.</span></span></div>
+							<input title="Critical Context Maintenance Threshold" type="number" id="context_management_critical_threshold" class="form-control push-right" min="25" max="95" step="1" style="max-width:90px">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Maintenance reserve (%) <span class="helpicon">?<span class="helptext">Reserve context capacity for archive verification and compaction generation. Default: 20%.</span></span></div>
+							<input title="Context Maintenance Reserve" type="number" id="context_management_reserve_percent" class="form-control push-right" min="5" max="35" step="1" style="max-width:90px">
+						</div>
+						<div class="settinglabel"><div class="justifyleft" id="context_management_support_info">Requires a KoboldCpp server with Automatic Context Management support.</div></div>
 
 						<h3>Advanced Settings</h3>
 						<div class="settinglabel">
@@ -36580,6 +38669,8 @@ Current version indicated by LITEVER below.
 	<script id="pwa-setup">
 	/* split: src/app/pwa-setup.js */
 	init();
+	// Retry capability discovery/recovery briefly because backend discovery may finish asynchronously.
+	setTimeout(() => context_management_startup_recovery().catch(error => console.warn("Context-management startup recovery failed:", error)), 1500);
 
 	//this is needed for PWA to work on chrome, so users can install KoboldAI Lite to device
 	if ('serviceWorker' in navigator) {
