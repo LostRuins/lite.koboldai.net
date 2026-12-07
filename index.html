@@ -4520,11 +4520,6 @@ Current version indicated by LITEVER below.
 	var last_response_obj = null;
 	var last_response_streamlog = "";
 	var lastcheckgenkey = ""; //for checking polled-streaming unique id when generating in kcpp
-	var context_management_active_generation = null;
-	var context_management_generation_epoch = 0;
-	var context_management_session_transition_in_progress = false;
-	var context_management_active_tool_calls = 0;
-	var context_management_compaction_operation_active = false;
 	var kai_poll_recoverykey = ""; //for recovering a lost polled streaming in case of disconnect.
 	var globalabortcontroller = null;
 	var passed_ai_warning_local = false;
@@ -8057,199 +8052,6 @@ async function context_management_finish_rollover(meta, checkpointState) {
 	await context_management_apply_rollover(meta, checkpointState);
 }
 
-function context_management_capture_session_context() {
-	return {
-		story_session: Number(story_session || 0),
-		session_epoch: Number(context_management_generation_epoch || 0),
-		session_id: String(context_management_get_session_id() || "")
-	};
-}
-
-function context_management_session_context_is_current(context) {
-	return !!context && Number(context.story_session) === Number(story_session || 0) &&
-		Number(context.session_epoch || 0) === Number(context_management_generation_epoch || 0) &&
-		String(context.session_id || "") === String(context_management_get_session_id() || "");
-}
-
-function context_management_begin_generation_context(submitPayload) {
-	const isKoboldCpp = custom_kobold_endpoint !== "";
-	let genkey = isKoboldCpp ? String(lastcheckgenkey || "") : "";
-	if (!genkey && isKoboldCpp && submitPayload && typeof submitPayload === "object") {
-		genkey = String(submitPayload.genkey || (submitPayload.params && submitPayload.params.genkey) || "");
-	}
-	context_management_active_generation = {
-		generation_id: genkey || String(pending_response_id || (Date.now().toString(36) + Math.random().toString(36).slice(2))),
-		genkey: genkey,
-		provider: isKoboldCpp ? "koboldcpp" : (custom_oai_key !== "" ? "custom_openai" : "other"),
-		session_id: String(context_management_get_session_id() || ""),
-		story_session: Number(story_session || 0),
-		session_epoch: Number(context_management_generation_epoch || 0),
-		started_at: Date.now()
-	};
-	return context_management_active_generation;
-}
-
-function context_management_clear_generation_context(expectedContext = null) {
-	if (!expectedContext || context_management_active_generation === expectedContext) {
-		context_management_active_generation = null;
-	}
-}
-
-function context_management_abort_local_request() {
-	try {
-		if (globalabortcontroller) globalabortcontroller.abort();
-	} catch (error) {
-		console.debug("[ACM] Local request abort reported an error:", error);
-	}
-	globalabortcontroller = null;
-}
-
-async function context_management_cancel_interactive_generation_for_session_change() {
-	const active = context_management_active_generation;
-	const pendingId = String(pending_response_id || "");
-	const hasPendingRequest = !!(pendingId && pendingId !== "-1");
-	if (!active && !hasPendingRequest) {
-		cancel_websearch();
-		return { cancelled: false, active: false };
-	}
-	if (context_management_active_tool_calls > 0) {
-		throw new Error("An MCP tool operation is still executing. New Session is blocked so its external side effects and result cannot be detached from the originating session.");
-	}
-	if (custom_kobold_endpoint !== "") {
-		const genkey = String((active && active.genkey) || lastcheckgenkey || "");
-		if (!genkey) throw new Error("A KoboldCpp generation is pending, but Lite has no generation key. Refusing to clear the session without a targeted backend abort.");
-		let lastError = null;
-		for (let attempt = 0; attempt < 20; ++attempt) {
-			try {
-				const response = await fetch(apply_proxy_url(custom_kobold_endpoint + koboldcpp_abort_endpoint), {
-					method: "POST",
-					headers: get_kobold_header(),
-					body: JSON.stringify({ genkey: genkey }),
-					cache: "no-store"
-				});
-				if (!response.ok) throw new Error("KoboldCpp abort endpoint returned HTTP " + response.status);
-				const data = await response.json();
-				const accepted = String(data && data.success).toLowerCase() === "true";
-				if (accepted) {
-					console.info("[ACM] KoboldCpp acknowledged cancellation", { genkey: genkey, response: data });
-					context_management_abort_local_request();
-					clear_poll_flags();
-					context_management_clear_generation_context(active);
-					show_abort_button(false);
-					return { cancelled: true, active: true, backend: data };
-				}
-				lastError = new Error("KoboldCpp has not accepted the abort for generation " + genkey);
-			} catch (error) { lastError = error; }
-			await new Promise(resolve => setTimeout(resolve, 150));
-		}
-		throw new Error("Could not obtain a targeted abort acknowledgement from KoboldCpp. The existing conversation was not cleared. " + (lastError ? lastError.message : ""));
-	}
-	// For providers without a server-side keyed abort API, close the client transport.
-	context_management_abort_local_request();
-	clear_poll_flags();
-	context_management_clear_generation_context(active);
-	show_abort_button(false);
-	return { cancelled: true, active: true, backend: "client_transport_aborted" };
-}
-
-function context_management_pagehide_abort_generation() {
-	const active = context_management_active_generation;
-	if (!active || active.provider !== "koboldcpp" || !active.genkey || !custom_kobold_endpoint) return;
-	try {
-		fetch(apply_proxy_url(custom_kobold_endpoint + koboldcpp_abort_endpoint), {
-			method: "POST",
-			headers: get_kobold_header(),
-			body: JSON.stringify({ genkey: active.genkey }),
-			keepalive: true,
-			cache: "no-store"
-		}).catch(() => {});
-	} catch (error) {
-		// Best effort only. KoboldCpp's keepalive/disconnect monitor is the fallback.
-	}
-}
-
-if (!window.__koboldContextPagehideAbortBound) {
-	window.__koboldContextPagehideAbortBound = true;
-	window.addEventListener("pagehide", context_management_pagehide_abort_generation, { capture: true });
-}
-
-async function context_management_wait_for_compaction_job(meta, sessionId, snapshot) {
-	context_management_compaction_operation_active = true;
-	try {
-		if (!meta.compaction_operation_id) {
-			// Repeated POST after a browser disconnect is safe: the backend deduplicates
-			// on (session_id, maintenance_ticket) and returns the existing operation.
-			const accepted = await context_management_request("POST", "compact", {
-				ticket: meta.ticket,
-				snapshot: snapshot
-			}, sessionId);
-			if (accepted && accepted.status === "compacted" && accepted.compacted_state) return accepted;
-			if (!accepted || accepted.status !== "accepted" || !accepted.operation_id) throw new Error("Backend did not return a completed compaction or an accepted operation ID");
-			meta.compaction_operation_id = String(accepted.operation_id);
-			meta.compaction_operation_ticket = String(meta.ticket || "");
-			meta.stage = "compaction_submitted";
-			meta.compaction_progress = accepted.progress || null;
-			await context_management_save_pending(meta);
-			console.info("[ACM] Backend accepted compaction operation", meta.compaction_operation_id);
-		}
-
-		let transportFailures = 0;
-		let lastProgressSignature = "";
-		while (true) {
-			let operation;
-			try {
-				operation = await context_management_request("GET", "operations/" + encodeURIComponent(meta.compaction_operation_id), null, sessionId);
-				transportFailures = 0;
-			} catch (error) {
-				if (error && [400, 403, 404].includes(error.status)) throw error;
-				transportFailures += 1;
-				if (transportFailures >= 12) {
-					const pendingError = new Error("The browser temporarily lost contact with backend-owned compaction. Its operation ID remains saved; refresh Lite to reattach. Last error: " + String(error.message || error));
-					pendingError.operationPending = true;
-					throw pendingError;
-				}
-				await new Promise(resolve => setTimeout(resolve, Math.min(5000, 500 * transportFailures)));
-				continue;
-			}
-			const status = String(operation && operation.status || "").toLowerCase();
-			if (operation && operation.progress) {
-				meta.compaction_progress = operation.progress;
-				const signature = JSON.stringify(operation.progress);
-				if (signature !== lastProgressSignature) {
-					lastProgressSignature = signature;
-					await context_management_save_pending(meta);
-					console.info("[ACM] Backend-owned compaction progress", meta.compaction_operation_id, operation.progress);
-				}
-			}
-			if (["succeeded", "complete", "completed"].includes(status)) {
-				const result = operation.result || operation;
-				if (!result.compacted_state) throw new Error("Compaction job completed without a compacted_state");
-				meta.compaction_result_sha256 = result.checkpoint_sha256 || operation.checkpoint_sha256 || "";
-				meta.stage = "compaction_succeeded";
-				await context_management_save_pending(meta);
-				return { status: "compacted", compacted_state: result.compacted_state, checkpoint_sha256: meta.compaction_result_sha256, operation_id: meta.compaction_operation_id };
-			}
-			if (["failed", "cancelled", "canceled", "interrupted"].includes(status)) throw new Error("Backend compaction job " + status + ": " + String(operation.error || operation.message || "No further details"));
-			if (!["accepted", "queued", "running", "cancel_requested", "cancelling"].includes(status)) throw new Error("Unknown backend compaction state: " + status);
-			await new Promise(resolve => setTimeout(resolve, Math.max(500, Math.min(3000, Number(operation.poll_after_ms || 1000)))));
-		}
-	} finally {
-		context_management_compaction_operation_active = false;
-	}
-}
-
-async function context_management_ack_compaction_job(meta, sessionId) {
-	if (!meta || !meta.compaction_operation_id || meta.compaction_acknowledged || !meta.compaction_result_sha256) return;
-	await context_management_request("POST", "operations/" + encodeURIComponent(meta.compaction_operation_id) + "/ack", {
-		ticket: meta.compaction_operation_ticket || meta.ticket,
-		checkpoint_sha256: meta.compaction_result_sha256
-	}, sessionId);
-	meta.compaction_acknowledged = true;
-	meta.compaction_ack_pending = false;
-	await context_management_save_pending(meta);
-	console.info("[ACM] Backend compaction result acknowledged after local checkpoint read-back verification", meta.compaction_operation_id);
-}
-
 async function context_management_run(status, forceResume = false) {
 	if (context_management_maintenance_in_progress || !context_management_backend_available() || !context_management_supported) {
 		console.debug("[ACM] Maintenance runner not started: already running or backend unsupported.");
@@ -8323,31 +8125,9 @@ async function context_management_run(status, forceResume = false) {
 			throw new Error("Backend reports maintenance in progress but the local transaction ticket is missing. The original conversation was retained.");
 		}
 		if (currentStatus.state !== "maintenance") {
-			// The backend ContextManager can restart independently of the durable
-			// compaction job journal. Reconcile the job before making a new ticket.
-			if (meta.compaction_operation_id) {
-				let priorOperation = null;
-				try { priorOperation = await context_management_request("GET", "operations/" + encodeURIComponent(meta.compaction_operation_id), null, sessionId); }
-				catch (operationError) { console.warn("[ACM] Could not reconcile the previous backend compaction job:", operationError); }
-				const priorState = String(priorOperation && priorOperation.status || "").toLowerCase();
-				if (["succeeded", "complete", "completed"].includes(priorState)) {
-					if (!meta.compaction_operation_ticket) meta.compaction_operation_ticket = String(meta.ticket || "");
-					console.info("[ACM] Reusing the durable successful compaction result after backend maintenance-state restart.", meta.compaction_operation_id);
-				} else if (["queued", "running", "cancel_requested", "cancelling"].includes(priorState)) {
-					throw new Error("Backend maintenance state is missing while its compaction operation is still active. Refusing to create a duplicate operation.");
-				} else {
-					meta.previous_compaction_operation_id = meta.compaction_operation_id;
-					meta.compaction_operation_id = "";
-					meta.compaction_operation_ticket = "";
-					meta.compaction_result_sha256 = "";
-					meta.compaction_acknowledged = false;
-					meta.stage = "archive_verified";
-					await context_management_save_pending(meta);
-					console.warn("[ACM] Previous compaction job is not reusable; a new operation will be submitted against the verified archive.", priorState || "not found");
-				}
-			}
-			// A new in-memory ticket reuses the verified browser archive. A durable
-			// successful job result remains attached to its original ticket.
+			// If the backend restarted, its in-memory state is new. A locally
+			// persisted transaction can safely start a fresh ticket and replay
+			// its verified archive/checkpoint records.
 			const forceBegin = currentStatus.state === "normal" && !!meta;
 			console.info("[ACM] Starting maintenance transaction.", { session_id: sessionId, state: currentStatus.state });
 			const started = await context_management_request("POST", "begin", {
@@ -8390,8 +8170,10 @@ async function context_management_run(status, forceResume = false) {
 			const saved = await context_management_read_verified(meta.checkpoint_key, meta.checkpoint_sha256);
 			compactedState = saved.value;
 		} else {
-			const snapshot = await context_management_build_snapshot();
-			const compacted = await context_management_wait_for_compaction_job(meta, sessionId, snapshot);
+			const compacted = await context_management_request("POST", "compact", {
+				ticket: meta.ticket,
+				snapshot: await context_management_build_snapshot()
+			}, sessionId);
 			if (!compacted || compacted.status !== "compacted" || !compacted.compacted_state) throw new Error("Backend compaction did not return a structured state");
 			compactedState = compacted.compacted_state;
 			// The deferred user request is captured verbatim by Lite. Do not rely
@@ -8415,7 +8197,6 @@ async function context_management_run(status, forceResume = false) {
 		}
 
 		const checkpoint = await context_management_read_verified(meta.checkpoint_key, meta.checkpoint_sha256);
-		if (meta.compaction_operation_id && !meta.compaction_acknowledged) await context_management_ack_compaction_job(meta, sessionId);
 		await context_management_request("POST", "checkpoint", {
 			ticket: meta.ticket,
 			checkpoint_ref: meta.checkpoint_key,
@@ -8428,15 +8209,11 @@ async function context_management_run(status, forceResume = false) {
 		await context_management_finish_rollover(meta, checkpoint.value);
 	} catch (error) {
 		console.error("[ACM] Automatic context maintenance failed; the original conversation was retained.", error);
-		if (!error.operationPending && meta && meta.ticket && meta.stage !== "rollover_ready" && meta.stage !== "rollover_authorized") {
+		if (meta && meta.ticket && meta.stage !== "rollover_ready" && meta.stage !== "rollover_authorized") {
 			try { await context_management_request("POST", "fail", { ticket: meta.ticket, reason: String(error.message || error) }, meta.session_id); }
 			catch (failError) { console.warn("[ACM] Could not mark maintenance as failed:", failError); }
 		}
-		if (error.operationPending) {
-			msgbox("The browser lost contact with backend-owned compaction. The operation ID and original archive remain saved; refresh Lite to reattach and retrieve its result. Error: " + String(error.message || error), "Context Maintenance Monitoring Interrupted");
-		} else {
-			msgbox("Automatic context maintenance could not complete. The existing conversation was not reset. Any verified archive or checkpoint remains in browser storage. Error: " + String(error.message || error), "Context Maintenance Failed");
-		}
+		msgbox("Automatic context maintenance could not complete. The existing conversation was not reset. Any verified archive or checkpoint remains in browser storage. Error: " + String(error.message || error), "Context Maintenance Failed");
 	} finally {
 		context_management_maintenance_in_progress = false;
 	}
@@ -8573,7 +8350,6 @@ async function context_management_startup_recovery() {
 	function get_kobold_header()
 	{
 		let header = {'Content-Type': 'application/json'};
-		if (custom_kobold_endpoint !== "") header["X-KoboldCpp-Keepalive"] = "true";
 		if(custom_kobold_key!="")
 		{
 			header['Authorization'] = 'Bearer ' + custom_kobold_key;
@@ -8654,7 +8430,6 @@ async function context_management_startup_recovery() {
 	}
 	function kobold_api_sync_req(sub_endpt,submit_payload,trackedgenid)
 	{
-		const requestSessionContext = context_management_capture_session_context();
 		let reqOpt = {
 		method: 'POST', // or 'PUT'
 		headers: get_kobold_header(),
@@ -8667,7 +8442,6 @@ async function context_management_startup_recovery() {
 		fetch(sub_endpt, reqOpt)
 		.then((response) => response.json())
 		.then((data) => {
-			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.log("sync kobold_api_stream response: " + JSON.stringify(data));
 			if (data && data.code === "context_maintenance_required" && localsettings.context_management_enabled) {
 				context_management_handle_required(data.context_status || null);
@@ -8708,7 +8482,6 @@ async function context_management_startup_recovery() {
 		})
 		.catch((error) =>
 		{
-			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.error('Error:', error);
 			if(error.name!="AbortError") //aborts are silent
 			{
@@ -8731,7 +8504,6 @@ async function context_management_startup_recovery() {
 	}
 	function kobold_api_stream_sse(sub_endpt,submit_payload)
 	{
-		const requestSessionContext = context_management_capture_session_context();
 		synchro_pending_stream = "";
 		let reqOpt =
 		{method: 'POST',
@@ -8743,7 +8515,6 @@ async function context_management_startup_recovery() {
 		}
 		fetch(sub_endpt, reqOpt)
 		.then(x => {
-			if (!context_management_session_context_is_current(requestSessionContext)) { try { if (x.body) x.body.cancel(); } catch (e) {} return null; }
 			if(x.ok)
 			{
 				return x;
@@ -8762,7 +8533,6 @@ async function context_management_startup_recovery() {
 
 		})
 		.then(resp => {
-			if (!resp || !context_management_session_context_is_current(requestSessionContext)) return;
 			resp.body
 			.pipeThrough(new TextDecoderStream())
 			.pipeThrough(new TransformStream({
@@ -8784,7 +8554,6 @@ async function context_management_startup_recovery() {
 			}))
 			.pipeTo(new WritableStream({
 				write(chunk) {
-					if (!context_management_session_context_is_current(requestSessionContext)) return;
 					let was_empty = (synchro_pending_stream=="");
 					//cut stream if aborted
 					if(pending_response_id && pending_response_id != "-1" && pending_response_id != "")
@@ -8813,7 +8582,6 @@ async function context_management_startup_recovery() {
 					}
 				},
 				close() { //end of stream
-					if (!context_management_session_context_is_current(requestSessionContext)) return;
 
 					let finish_actions = function()
 					{
@@ -8855,7 +8623,6 @@ async function context_management_startup_recovery() {
 								finish_actions();
 							})
 							.catch((error) => {
-								if (!context_management_session_context_is_current(requestSessionContext)) return;
 								console.error('Error:', error);
 								finish_actions();
 							});
@@ -8880,7 +8647,6 @@ async function context_management_startup_recovery() {
 			}));
 		})
 		.catch((error) => {
-			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.error('Error:', error);
 			if (error && error.contextMaintenance) {
 				clear_poll_flags();
@@ -8987,7 +8753,6 @@ async function context_management_startup_recovery() {
 	}
 	function oai_api_sync_req(targetep,oai_payload,oaiheaders)
 	{
-		const requestSessionContext = context_management_capture_session_context();
 		fetch(targetep, {
 			method: 'POST',
 			headers: oaiheaders,
@@ -8996,7 +8761,6 @@ async function context_management_startup_recovery() {
 		})
 		.then((response) => response.json())
 		.then((data) => {
-			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.log("sync finished response: " + JSON.stringify(data));
 			if (data && data.code === "context_maintenance_required" && localsettings.context_management_enabled) {
 				context_management_handle_required(data.context_status || null);
@@ -9123,7 +8887,6 @@ async function context_management_startup_recovery() {
 			}
 		})
 		.catch((error) => {
-			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.error('Error:', error);
 			clear_poll_flags();
 			render_gametext();
@@ -9133,7 +8896,6 @@ async function context_management_startup_recovery() {
 	}
 	function oai_api_stream_sse(sub_endpt,submit_payload,submit_headers)
 	{
-		const requestSessionContext = context_management_capture_session_context();
 		synchro_pending_stream = "";
 		streaming_was_thinking = false;
 		let logprobs_content_arr = [];
@@ -9192,7 +8954,6 @@ async function context_management_startup_recovery() {
 		let cached_stop_seq = get_stop_sequences();
 		fetch(sub_endpt, reqOpt)
 		.then(x => {
-			if (!context_management_session_context_is_current(requestSessionContext)) { try { if (x.body) x.body.cancel(); } catch (e) {} return null; }
 			if(x.ok)
 			{
 				return x;
@@ -9211,7 +8972,6 @@ async function context_management_startup_recovery() {
 			}
 		})
 		.then(resp => {
-			if (!resp || !context_management_session_context_is_current(requestSessionContext)) return;
 			resp.body
 			.pipeThrough(new TextDecoderStream())
 			.pipeThrough(new TransformStream({
@@ -9244,7 +9004,6 @@ async function context_management_startup_recovery() {
 			}))
 			.pipeTo(new WritableStream({
 				write(chunk) {
-					if (!context_management_session_context_is_current(requestSessionContext)) return;
 					let was_empty = (synchro_pending_stream=="");
 					//cut stream if aborted
 					if(pending_response_id && pending_response_id != "-1" && pending_response_id != "")
@@ -9517,7 +9276,6 @@ async function context_management_startup_recovery() {
 					}
 				},
 				close() { //end of stream
-					if (!context_management_session_context_is_current(requestSessionContext)) return;
 					if(responses_stream_active)
 					{
 						finish_responses_stream();
@@ -9588,7 +9346,6 @@ async function context_management_startup_recovery() {
 			}));
 		})
 		.catch((error) => {
-			if (!context_management_session_context_is_current(requestSessionContext)) return;
 			console.error('Error:', error);
 			if (error && error.contextMaintenance) {
 				// The 409 is an intentional deferral. The ACM handler has already
@@ -11327,7 +11084,20 @@ function MCPToolCatalogExtractTextFromMessages(messages) {
 	return parts.join("\n").slice(-MCPToolCatalogSettingNumber("mcp_tool_catalog_task_text_chars", MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT, 1000, 50000));
 }
 
+function MCPToolCatalogIsInventoryRequest(text) {
+	// Inspect only the tail, where the current user request normally appears.
+	// Do not let system instructions or older discussion trigger inventory mode.
+	const tail = String(text || "").slice(-1600).toLowerCase();
+	return /\b(?:list|show|enumerate|display|print|give me)\b[\s\S]{0,100}\b(?:all|available|cached|registered|configured)\b[\s\S]{0,80}\b(?:mcp\s+)?tools?\b/.test(tail)
+		|| /\bwhat\s+(?:mcp\s+)?tools?\s+(?:are\s+)?(?:available|enabled|cached)\b/.test(tail)
+		|| /\ball\s+(?:available\s+)?mcp\s+tools?\b/.test(tail);
+}
+
 function MCPToolCatalogToolDefinitionsForModel(taskText) {
+	// An inventory request is answered from the local catalog. Expose only the
+	// compact resolver, not dozens of provider schemas that are irrelevant to
+	// listing. This also avoids a large second-generation prompt after lookup.
+	if (MCPToolCatalogEnabled() && MCPToolCatalogIsInventoryRequest(taskText)) return [];
 	const candidates = [];
 	const disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools : [];
 	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
@@ -11407,6 +11177,77 @@ function MCPToolCatalogSearch(query, providerHint, exactName) {
 		}
 	}
 	return output.sort((a, b) => b.score - a.score).slice(0, 12);
+}
+
+function MCPToolCatalogBuildInventory(providerHint) {
+	const hint = String(providerHint || "").toLowerCase();
+	const disabledAliases = new Set(Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools : []);
+	const providers = [];
+	const enabledTools = [];
+	const disabledTools = [];
+	const notFullyDiscovered = [];
+	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
+		const providerId = MCPToolCatalogProviderId(url);
+		const identity = MCPToolCatalogProviderIdentity(url);
+		if (hint && !url.toLowerCase().includes(hint) && !providerId.toLowerCase().includes(hint) && !identity.toLowerCase().includes(hint)) continue;
+		const discoveryStatus = String(entry.discovery_status || "legacy_cached");
+		const tools = Array.isArray(entry.tools) ? entry.tools : [];
+		providers.push({ provider_id: providerId, server_identity: identity, discovery_status: discoveryStatus, cached_tool_count: tools.length });
+		if (discoveryStatus !== "complete" && discoveryStatus !== "legacy_cached") {
+			notFullyDiscovered.push({ provider_id: providerId, server_identity: identity, discovery_status: discoveryStatus, last_error: String(entry.last_error || "") });
+		} else if (discoveryStatus === "unscanned" || discoveryStatus === "failed") {
+			notFullyDiscovered.push({ provider_id: providerId, server_identity: identity, discovery_status: discoveryStatus, last_error: String(entry.last_error || "") });
+		}
+		for (const tool of tools) {
+			if (!tool || !tool.function || !tool.function.name) continue;
+			const alias = String(tool.function.name);
+			const originalName = MCPToolCatalogToolOriginalName(tool);
+			const description = String(tool.function.description || tool.function.title || "").replace(/\s+/g, " ").trim();
+			const item = { provider_id: providerId, server_identity: identity, alias, original_name: originalName, description: description.slice(0, 180), disabled: disabledAliases.has(alias) };
+			if (item.disabled) disabledTools.push(item); else enabledTools.push(item);
+		}
+	}
+	enabledTools.sort((a, b) => a.provider_id.localeCompare(b.provider_id) || a.alias.localeCompare(b.alias));
+	disabledTools.sort((a, b) => a.provider_id.localeCompare(b.provider_id) || a.alias.localeCompare(b.alias));
+	providers.sort((a, b) => a.provider_id.localeCompare(b.provider_id));
+	return {
+		provider_count: providers.length,
+		tool_count: enabledTools.length,
+		disabled_tool_count: disabledTools.length,
+		providers,
+		tools: enabledTools,
+		disabled_tools: disabledTools,
+		providers_not_fully_discovered: notFullyDiscovered,
+		internal_tools: MCPToolCatalogCanResolveCatalog() ? [MCP_CATALOG_RESOLVER_NAME] : []
+	};
+}
+
+function MCPToolCatalogFormatInventory(inventory) {
+	const lines = [
+		"## Cached MCP tool inventory",
+		"Providers: " + inventory.provider_count + " | Enabled provider tools: " + inventory.tool_count + " | Disabled tools: " + inventory.disabled_tool_count,
+		"This is a local cache listing; no MCP tools/list discovery was performed."
+	];
+	for (const provider of inventory.providers) {
+		const tools = inventory.tools.filter(item => item.provider_id === provider.provider_id);
+		const disabled = inventory.disabled_tools.filter(item => item.provider_id === provider.provider_id);
+		lines.push("", "### " + provider.provider_id + " (" + provider.server_identity + ") — " + provider.discovery_status);
+		for (const tool of tools) {
+			const original = tool.original_name !== tool.alias ? " [provider name: " + tool.original_name + "]" : "";
+			lines.push("- `" + tool.alias + "`" + original + (tool.description ? " — " + tool.description : ""));
+		}
+		for (const tool of disabled) lines.push("- `" + tool.alias + "` — disabled in Lite settings");
+		if (!tools.length && !disabled.length) lines.push("- No cached tool definitions");
+	}
+	if (inventory.internal_tools.length) lines.push("", "### Lite internal tools", ...inventory.internal_tools.map(name => "- `" + name + "` (local catalog utility; not an MCP provider tool)"));
+	if (inventory.providers_not_fully_discovered.length) {
+		lines.push("", "### Discovery caveat", "Some configured providers do not have a complete discovery record:");
+		for (const provider of inventory.providers_not_fully_discovered) lines.push("- " + provider.provider_id + " — " + provider.discovery_status + (provider.last_error ? ": " + provider.last_error : ""));
+		lines.push("The inventory above is complete for cached schemas, but these providers may have additional tools not yet cached.");
+	}
+	if (!inventory.providers.length) lines.push("", "No configured MCP providers with cached catalogs were found.");
+	return lines.join("\n");
 }
 
 function MCPToolCatalogConfiguredProviderEntries(providerHint) {
@@ -11495,7 +11336,15 @@ async function MCPToolCatalogResolveNeededTool(args) {
 	const exactName = String(args.tool_name || "").trim();
 	const providerHint = String(args.provider_hint || args.provider || "").trim();
 	const forceRefresh = args.force_refresh === true;
-	if (!query && !exactName) return { ok: false, status: "invalid_request", error: "Supply a tool_name, capability, or descriptive query." };
+	const inventoryRequest = args.action === "list" || args.list_all === true || MCPToolCatalogIsInventoryRequest(query);
+	if (!query && !exactName && !inventoryRequest) return { ok: false, status: "invalid_request", error: "Supply a tool_name, capability, or descriptive query." };
+	// A plain inventory request is served directly from the local cache. It does
+	// not perform discovery and does not return provider schemas for reinjection.
+	if (inventoryRequest && !forceRefresh) {
+		const inventory = MCPToolCatalogBuildInventory(providerHint);
+		return { ok: true, status: "catalog_inventory", refreshed: false, discovery_performed: false,
+			direct_display: true, inventory, display_text: MCPToolCatalogFormatInventory(inventory) };
+	}
 
 	// Normal resolution is cache-first. Explicit user/session refresh requests
 	// deliberately bypass this shortcut and rediscover only the requested scope.
@@ -11592,6 +11441,13 @@ async function MCPToolCatalogResolveNeededTool(args) {
 	if (typeof Render_MCP_Tools === "function") Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools);
 	matches = MCPToolCatalogSearch(query, providerHint, exactName);
 	const enabledMatches = matches.filter(match => !match.disabled);
+	if (inventoryRequest) {
+		const inventory = MCPToolCatalogBuildInventory(providerHint);
+		return { ok: providerResults.some(item => item.status === "complete"), status: "catalog_inventory_refreshed",
+			refreshed: true, discovery_performed: true, cache_persisted: cachePersisted,
+			provider_results: providerResults, direct_display: true, inventory,
+			display_text: MCPToolCatalogFormatInventory(inventory) };
+	}
 	return {
 		ok: forceRefresh ? providerResults.some(item => item.status === "complete") : enabledMatches.length > 0,
 		status: forceRefresh ? "catalog_refreshed" : (enabledMatches.length > 0 ? "refreshed_match" : (matches.length > 0 ? "tool_disabled_by_user" : (providerResults.some(item => item.status === "failed") ? "discovery_failed" : "not_found_after_refresh"))),
@@ -11622,11 +11478,12 @@ function MCPToolCatalogResolverToolDefinition() {
 		type: "function",
 		function: {
 			name: MCP_CATALOG_RESOLVER_NAME,
-			description: "Local KoboldAI Lite MCP catalog resolver. Use this when a required MCP capability/tool is missing from the currently exposed definitions, or when the user/session explicitly requests a catalog rescan (then set force_refresh=true). Normal lookup searches the separate persistent catalog first. Do not rediscover tools during ordinary generations or merely after context rollover. Do not call it for tools already exposed. Use this when the current task requires an MCP tool/capability that is not among the exposed provider tools. It searches the separately persisted local tool catalog first without network discovery. Only when no cached match exists does it perform one targeted tools/list refresh of the relevant configured provider(s). It returns actual model-visible tool aliases; those definitions are supplied on the next generation. This resolver does not execute the provider tool and does not claim that any external operation succeeded.",
+			description: "Local KoboldAI Lite MCP catalog resolver. For a user request to list/show/enumerate all available MCP tools, call with action=list; Lite will render the compact cached inventory directly without another model generation or provider discovery. For a missing capability/tool, use normal cache-first resolution. For an explicit catalog rescan, set force_refresh=true. Do not rediscover tools during ordinary generations or merely after context rollover. The resolver does not execute provider tools and does not claim external operations succeeded.",
 			parameters: {
 				type: "object",
 				properties: {
-					query: { type: "string", description: "What capability or operation is needed, e.g. persist research findings in the project context store." },
+					action: { type: "string", enum: ["resolve", "list"], description: "Use list when the user asks to list/show/enumerate all cached available MCP tools. Use resolve for a specific missing capability." },
+				query: { type: "string", description: "What capability or operation is needed, e.g. persist research findings in the project context store; for inventory listing, use action=list." },
 					tool_name: { type: "string", description: "Optional exact MCP tool name if known." },
 					provider_hint: { type: "string", description: "Provider scope for targeted discovery after a cache miss; use a provider_id or server_identity returned by the resolver. Omit for cache lookup. Omit with force_refresh=true only when the user/session explicitly requests a full scan." },
 					capability: { type: "string", description: "Optional capability label, such as knowledge.persist." },
@@ -11919,14 +11776,34 @@ function MCPToolCatalogStatus() {
 			});
 		});
 	}
-	function MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext = null)
+	function MCPToolCallFinishDirect(toolcall_obj, callresp, visibleText)
 	{
-		if (sessionContext && !context_management_session_context_is_current(sessionContext)) {
-			context_management_active_tool_calls = Math.max(0, context_management_active_tool_calls - 1);
-			console.warn("[ACM] Discarded a tool result from an obsolete session", sessionContext.session_id);
+		// Only use direct rendering for the single local inventory operation.
+		// Other tool calls retain Lite's normal model-mediated continuation path.
+		if (!toolcall_obj || !toolcall_obj.tool_calls || toolcall_obj.tool_calls.length !== 1) {
+			MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			return;
 		}
-		context_management_active_tool_calls = Math.max(0, context_management_active_tool_calls - 1);
+		let callresptxt = "";
+		if (!(gametext_arr.length > 0 && gametext_arr[gametext_arr.length - 1].trim().endsWith("{{[OUTPUT]}}"))) {
+			callresptxt = get_instructendplaceholder();
+		}
+		callresptxt += JSON.stringify(callresp) + get_instructendplaceholder();
+		gametext_arr.push(callresptxt);
+		const answer = String(visibleText || "");
+		const assistantText = localsettings.opmode == 3 ? wrap_newgen_chat_format(answer) : answer;
+		if (assistantText) gametext_arr.push(assistantText);
+		void context_management_record_task_event("tool_result", callresp).catch(error => console.error("[ACM] Tool-result capture failed:", error));
+		void context_management_record_task_event("assistant_response", answer).catch(error => console.error("[ACM] Assistant result capture failed:", error));
+		pending_response_id = "";
+		poll_in_progress = false;
+		show_abort_button(false);
+		context_management_turn_continuation = false;
+		render_gametext(false, false);
+	}
+
+	function MCPToolCallFinishCurrent(toolcall_obj, callresp)
+	{
 		let callresptxt = "";
 		if(!(gametext_arr.length>0 && gametext_arr[gametext_arr.length-1].trim().endsWith("{{[OUTPUT]}}")))
 		{
@@ -11942,7 +11819,7 @@ function MCPToolCatalogStatus() {
 
 		if(toolcall_obj.tool_calls.length > 1)
 		{
-			MCPToolCall({"tool_calls":toolcall_obj.tool_calls.slice(1)}, sessionContext);
+			MCPToolCall({"tool_calls":toolcall_obj.tool_calls.slice(1)});
 		}
 		else
 		{
@@ -11954,16 +11831,13 @@ function MCPToolCatalogStatus() {
 			render_gametext(false,false);
 		}
 	}
-	function MCPToolCall(toolcall_obj, sessionContext = null)
+	function MCPToolCall(toolcall_obj)
 	{
-		if (!sessionContext) sessionContext = context_management_capture_session_context();
-		if (!context_management_session_context_is_current(sessionContext)) { console.warn("[ACM] Refusing tool invocation for obsolete session", sessionContext.session_id); return; }
 		if(!toolcall_obj || !toolcall_obj.tool_calls || toolcall_obj.tool_calls.length==0)
 		{
 			console.log("Error: cannot call tool, toolcall_obj is empty");
 			return;
 		}
-		context_management_active_tool_calls += 1;
 		let toolcall = toolcall_obj.tool_calls[0];
 		let callname = toolcall.function ? toolcall.function.name : "";
 		let callid = toolcall.id;
@@ -11978,7 +11852,7 @@ function MCPToolCatalogStatus() {
 		catch (e) {
 			console.log("Failed to parse tool call!");
 			callresp.content = JSON.stringify({ error: "Invalid tool arguments" });
-			MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+			MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			return;
 		}
 
@@ -11988,11 +11862,16 @@ function MCPToolCatalogStatus() {
 		if (callname === MCP_CATALOG_RESOLVER_NAME) {
 			pending_response_id = "toolcall-catalog-" + (Date.now()).toString(36);
 			MCPToolCatalogResolveNeededTool(callargs).then(result => {
+				if (result && result.direct_display === true && typeof result.display_text === "string") {
+					callresp.content = JSON.stringify({ ok: result.ok, status: result.status, refreshed: result.refreshed, discovery_performed: result.discovery_performed, provider_count: result.inventory.provider_count, tool_count: result.inventory.tool_count, disabled_tool_count: result.inventory.disabled_tool_count });
+					MCPToolCallFinishDirect(toolcall_obj, callresp, result.display_text);
+					return;
+				}
 				callresp.content = JSON.stringify(result);
-				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			}).catch(error => {
 				callresp.content = JSON.stringify({ ok: false, status: "resolver_failed", error: error && error.message ? error.message : String(error) });
-				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			});
 			return;
 		}
@@ -12009,10 +11888,10 @@ function MCPToolCatalogStatus() {
 						? "The requested tool schema is now in the catalog and will be exposed on the next generation. This function call was not executed; issue a new call using the returned alias."
 						: "The requested tool is not available. No call was executed."
 				});
-				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			}).catch(error => {
 				callresp.content = JSON.stringify({ ok: false, error: error.message || String(error), executed: false });
-				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			});
 			return;
 		}
@@ -12059,7 +11938,7 @@ function MCPToolCatalogStatus() {
 					}
 					callresp.content = mcp_content_has_media(outitems) ? outitems : JSON.stringify(outitems);
 				}
-				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			}).catch(async function (error) {
 				const message = error && error.message ? error.message : String(error);
 				if (MCPToolCatalogIsUnknownToolError(message) && MCPToolCatalogAutoDiscoverEnabled()) {
@@ -12083,12 +11962,12 @@ function MCPToolCatalogStatus() {
 				} else {
 					callresp.content = JSON.stringify({ error: "Tool call failed", details: message, executed: false });
 				}
-				MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			});
 		}
 		else
 		{
-			MCPToolCallFinishCurrent(toolcall_obj, callresp, sessionContext);
+			MCPToolCallFinishCurrent(toolcall_obj, callresp);
 		}
 	}
 	function parseMcpUrls() {
@@ -22109,41 +21988,15 @@ function MCPToolCatalogStatus() {
 		document.getElementById("newgamecontainer").classList.remove("hidden");
 	}
 
-	async function confirm_newgame() {
-		if (context_management_session_transition_in_progress) return;
-		if (context_management_maintenance_in_progress || context_management_compaction_operation_active) {
-			msgbox("Context maintenance is running or being recovered. Wait for it to finish before starting a new session. The archive and compaction result must not be abandoned.", "Maintenance In Progress");
-			return;
-		}
-		context_management_session_transition_in_progress = true;
-		try {
-			const oldSessionId = context_management_get_session_id();
-			const pendingMaintenance = await context_management_load_pending(oldSessionId);
-			if (pendingMaintenance) throw new Error("This session has an unfinished or recoverable maintenance transaction. Recover or complete it before starting a new session.");
-			if (context_management_active_tool_calls > 0) throw new Error("An MCP tool operation is still executing. Wait for it to finish before creating a new session.");
-			await context_management_cancel_interactive_generation_for_session_change();
-			localsettings.new_session_erase_memory = document.getElementById("new_session_erase_memory").checked;
-			hide_popups();
-			restart_new_game(true, !localsettings.new_session_erase_memory);
-			context_management_new_session_id();
-			context_management_turn_continuation = false;
-			context_management_pending_user_request = "";
-			context_management_resume_required = false;
-			context_management_pending = false;
-			context_management_last_status = null;
-			context_management_active_task_id = "";
-			context_management_continuity_cache = null;
-			context_management_continuity_session_id = "";
-			context_management_clear_generation_context();
-			sync_multiplayer(true);
-			update_for_sidepanel();
-			hide_popups();
-		} catch (error) {
-			console.error("[ACM] New Session was not started; existing session was preserved:", error);
-			msgbox("New Session was not started. The existing conversation was preserved. " + String(error.message || error), "Session Transition Blocked");
-		} finally {
-			context_management_session_transition_in_progress = false;
-		}
+	function confirm_newgame() {
+		localsettings.new_session_erase_memory = document.getElementById("new_session_erase_memory").checked;
+		hide_popups();
+		restart_new_game(true, !localsettings.new_session_erase_memory);
+		context_management_new_session_id();
+		context_management_turn_continuation = false;
+		sync_multiplayer(true);
+		update_for_sidepanel();
+		hide_popups();
 	}
 	function cancel_newgame()
 	{
@@ -22691,7 +22544,6 @@ function MCPToolCatalogStatus() {
 		cancel_websearch();
 		restore_retried_text();
 		pending_response_id = "";
-		context_management_clear_generation_context();
 		poll_in_progress = false;
 		synchro_polled_response = null;
 		synchro_polled_respimg = null;
@@ -22719,8 +22571,6 @@ function MCPToolCatalogStatus() {
 	/* split: src/session/new-game.js */
 	function restart_new_game(save = true, keep_memory = false) {
 		++story_session;
-		context_management_generation_epoch += 1;
-		context_management_clear_generation_context();
 		cancel_websearch();
 		tts_is_playing = false;
 		tts_is_processing = false;
@@ -23242,7 +23092,7 @@ function MCPToolCatalogStatus() {
 				console.error('Error:', error);
 			});
 		}
-		else if(custom_kobold_endpoint != "")
+		else if(is_using_kcpp_with_streaming())
 		{
 			//if logprobs used, request last
 			if(localsettings.request_logprobs && last_response_obj==null)
@@ -25672,9 +25522,9 @@ function MCPToolCatalogStatus() {
 				}
 			}
 
-			if(custom_kobold_endpoint != "")
+			if((custom_kobold_endpoint != "" && is_using_kcpp_with_streaming()))
 			{
-				lastcheckgenkey = "KCPP" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+				lastcheckgenkey = "KCPP"+(Math.floor(1000 + Math.random() * 9000)).toString();
 				kai_poll_recoverykey = "";
 				submit_payload.params.genkey = lastcheckgenkey;
 			}else{
@@ -26162,7 +26012,6 @@ function MCPToolCatalogStatus() {
 	/* split: src/generation/dispatch.js */
 	function dispatch_submit_generation(submit_payload, input_was_empty) //if input is not empty, always unban eos
 	{
-		context_management_begin_generation_context(submit_payload);
 		console.log(submit_payload);
 
 		start_time_taken(); //timestamp start request
@@ -29440,7 +29289,6 @@ function MCPToolCatalogStatus() {
 						console.log("sync request: handle recv reply");
 						pending_response_id = "";
 						poll_in_progress = false;
-						context_management_clear_generation_context();
 						let resp = normalize_oai_response_content(synchro_polled_response);
 						if(waiting_for_summarycall==0)
 						{
