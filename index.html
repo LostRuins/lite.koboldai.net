@@ -4279,6 +4279,7 @@ Current version indicated by LITEVER below.
 	var koboldcpp_version_endpoint = "/api/extra/version";
 	var koboldcpp_abort_endpoint = "/api/extra/abort";
 	var koboldcpp_check_endpoint = "/api/extra/generate/check";
+	var koboldcpp_recover_endpoint = "/api/extra/generate/recover";
 	var koboldcpp_logprobs_endpoint = "/api/extra/last_logprobs";
 	var koboldcpp_truemaxctxlen_endpoint = "/api/extra/true_max_context_length";
 	var koboldcpp_preloadstory_endpoint = "/api/extra/preloadstory";
@@ -8412,6 +8413,124 @@ async function context_management_startup_recovery() {
 			console.log("AbortController Not Supported: " + e);
 		}
 	}
+	let kcpp_stream_recovery_promise = null;
+	let kcpp_stream_recovery_key = "";
+	function can_recover_kcpp_stream(error)
+	{
+		return !!(error && error.name !== "AbortError" &&
+			custom_kobold_endpoint !== "" && is_using_kcpp_with_streaming() && lastcheckgenkey);
+	}
+	function finish_kcpp_recovered_response(response, apiFormat)
+	{
+		last_response_obj = JSON.parse(JSON.stringify(response));
+		if(apiFormat === 2)
+		{
+			let result = response && response.results && response.results.length > 0 ? response.results[0] : null;
+			if(!result) return false;
+			synchro_polled_response = result.text || "";
+			synchro_polled_resptoolcalls = Array.isArray(result.tool_calls) && result.tool_calls.length ? result.tool_calls : null;
+			last_stop_reason = result.finish_reason || "";
+		}
+		else if(apiFormat === 4)
+		{
+			let choice = response && response.choices && response.choices.length > 0 ? response.choices[0] : null;
+			let message = choice && choice.message ? choice.message : null;
+			if(!message) return false;
+			synchro_polled_response = normalize_oai_response_content(message.content);
+			let reasoning = message.reasoning_content || message.reasoning || "";
+			if(reasoning)
+			{
+				if(synchro_polled_response === "" && !(message.tool_calls && message.tool_calls.length))
+					synchro_polled_response = reasoning;
+				else
+					synchro_polled_response = `${localsettings.start_thinking_tag}${reasoning}${localsettings.stop_thinking_tag}${synchro_polled_response}`;
+			}
+			synchro_polled_resptoolcalls = Array.isArray(message.tool_calls) && message.tool_calls.length ? message.tool_calls : null;
+			last_stop_reason = choice.finish_reason || "";
+		}
+		else if(apiFormat === 8)
+		{
+			let normalized = normalize_oai_responses_output(response);
+			synchro_polled_response = normalized.text;
+			synchro_polled_resptoolcalls = normalized.tool_calls.length ? normalized.tool_calls : null;
+			last_stop_reason = normalized.tool_calls.length ? "tool_calls" : "stop";
+		}
+		else
+		{
+			return false;
+		}
+		synchro_pending_stream = "";
+		poll_in_progress = false;
+		poll_pending_response();
+		return true;
+	}
+	async function recover_kcpp_stream_after_disconnect(apiFormat, originalError)
+	{
+		let genkey = lastcheckgenkey;
+		if(!genkey || custom_kobold_endpoint === "") return false;
+		if(kcpp_stream_recovery_promise && kcpp_stream_recovery_key === genkey)
+			return await kcpp_stream_recovery_promise;
+		kcpp_stream_recovery_key = genkey;
+		kcpp_stream_recovery_promise = (async () => {
+			let started = Date.now();
+			let delay = 500;
+			let maxWaitMs = 30 * 60 * 1000;
+			console.warn("KoboldCpp stream disconnected; waiting for the original generation to finish and reconnecting by genkey.", genkey, originalError);
+			while(Date.now() - started < maxWaitMs)
+			{
+				try
+				{
+					let controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
+					let timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+					let options = {
+						method: "POST",
+						headers: get_kobold_header(),
+						body: JSON.stringify({genkey:genkey}),
+						cache: "no-store"
+					};
+					if(controller) options.signal = controller.signal;
+					let response;
+					try {
+						response = await fetch(apply_proxy_url(custom_kobold_endpoint + koboldcpp_recover_endpoint), options);
+					} finally {
+						if(timeoutId) clearTimeout(timeoutId);
+					}
+					let record = await response.json();
+					if(record.state === "completed")
+						return finish_kcpp_recovered_response(record.response, apiFormat);
+					if(record.state === "failed")
+						throw new Error(record.error || "The original generation failed before a recoverable response was produced.");
+					if(record.state === "not_found" || record.state === "invalid_request")
+						throw new Error("KoboldCpp no longer has a recovery record for this generation. It may have been aborted, expired, or the server restarted.");
+					if(record.state !== "running")
+						throw new Error("Unexpected generation recovery status: " + String(record.state));
+					if(apiFormat === 2 && typeof record.partial_text === "string" && record.partial_text !== "")
+					{
+						synchro_pending_stream = record.partial_text;
+						update_pending_stream_displays();
+					}
+					delay = 750;
+				}
+				catch(error)
+				{
+					if(error && error.message && (error.message.includes("no longer has a recovery record") || error.message.startsWith("Unexpected generation") || error.message.includes("original generation failed")))
+						throw error;
+					// A temporary outage also affects the recovery request. Retry it
+					// independently; never submit the original prompt a second time.
+					console.debug("KoboldCpp recovery endpoint unavailable; retrying.", error);
+				}
+				await new Promise(resolve => setTimeout(resolve, delay));
+				delay = Math.min(Math.round(delay * 1.7), 5000);
+			}
+			throw new Error("Timed out waiting for the original KoboldCpp generation to become recoverable.");
+		})();
+		try {
+			return await kcpp_stream_recovery_promise;
+		} finally {
+			kcpp_stream_recovery_promise = null;
+			kcpp_stream_recovery_key = "";
+		}
+	}
 	function show_last_incomplete_kai_syncpoll_request()
 	{
 		if(kai_poll_recoverykey=="")
@@ -8646,23 +8765,26 @@ async function context_management_startup_recovery() {
 				},
 				abort(error) {
 					console.error('Error:', error);
-					if(error.name!="AbortError") //aborts are silent. slightly diff logic
-					{
-						flush_streaming_text();
-						msgbox("Error while submitting prompt: " + error);
-						on_error_feedback();
-					}
+					// Transport failures are handled by the outer promise catch. Keep
+					// the pending generation state intact for genkey-based recovery.
+					if(error && error.name !== "AbortError") return;
 					clear_poll_flags();
 					render_gametext();
 				},
 			}));
 		})
-		.catch((error) => {
+		.catch(async (error) => {
 			console.error('Error:', error);
 			if (error && error.contextMaintenance) {
 				clear_poll_flags();
 				render_gametext();
 				return;
+			}
+			if(can_recover_kcpp_stream(error))
+			{
+				try {
+					if(await recover_kcpp_stream_after_disconnect(2, error)) return;
+				} catch(recoveryError) { error = recoveryError; }
 			}
 			if(error.name!="AbortError") //aborts are silent. slightly diff logic
 			{
@@ -9345,23 +9467,26 @@ async function context_management_startup_recovery() {
 				},
 				abort(error) {
 					console.error('Error:', error);
-					if(error.name!="AbortError") //aborts are silent. slightly diff logic
-					{
-						flush_streaming_text();
-						msgbox("Error while submitting prompt: " + error);
-						on_error_feedback();
-					}
+					// Transport failures are handled by the outer promise catch. Keep
+					// the pending generation state intact for genkey-based recovery.
+					if(error && error.name !== "AbortError") return;
 					clear_poll_flags();
 					render_gametext();
 				},
 			}));
 		})
-		.catch((error) => {
+		.catch(async (error) => {
 			console.error('Error:', error);
 			if (error && error.contextMaintenance) {
 				// The 409 is an intentional deferral. The ACM handler has already
 				// cleared transient generation flags and queued maintenance.
 				return;
+			}
+			if(can_recover_kcpp_stream(error))
+			{
+				try {
+					if(await recover_kcpp_stream_after_disconnect(4, error)) return;
+				} catch(recoveryError) { error = recoveryError; }
 			}
 			if(error.name!="AbortError") //aborts are silent. slightly diff logic
 			{
@@ -25582,9 +25707,15 @@ function MCPToolCatalogStatus() {
 
 			if((custom_kobold_endpoint != "" && is_using_kcpp_with_streaming()))
 			{
-				lastcheckgenkey = "KCPP"+(Math.floor(1000 + Math.random() * 9000)).toString();
+				lastcheckgenkey = "KCPP" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 				kai_poll_recoverykey = "";
 				submit_payload.params.genkey = lastcheckgenkey;
+				// Preserve streamed generations after a transient TCP outage.
+				if(localsettings.tokenstreammode !== 0)
+				{
+					submit_payload.params.kcpp_extra_args = submit_payload.params.kcpp_extra_args || {};
+					submit_payload.params.kcpp_extra_args.keep_text_gen_on_disconnect = 1;
+				}
 			}else{
 				lastcheckgenkey = "";
 				kai_poll_recoverykey = "";
