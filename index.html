@@ -7802,6 +7802,13 @@ async function context_management_check_capabilities() {
 	try {
 		context_management_capabilities = await context_management_request("GET", "capabilities");
 		context_management_supported = !!(context_management_capabilities && context_management_capabilities.supported && context_management_capabilities.protocol_version >= 1);
+		if (context_management_supported) {
+			console.info("[ACM] Backend capabilities:", {
+				protocol_version: context_management_capabilities.protocol_version,
+				async_compaction_jobs: context_management_capabilities.supports_async_compaction_jobs === true,
+				parallel_compaction: context_management_capabilities.supports_parallel_compaction === true
+			});
+		}
 	} catch (error) {
 		context_management_supported = false;
 		if (!String(error.message || error).includes("HTTP 404")) console.debug("Context management is not available on this server:", error);
@@ -8055,6 +8062,88 @@ async function context_management_finish_rollover(meta, checkpointState) {
 	await context_management_apply_rollover(meta, checkpointState);
 }
 
+async function context_management_sleep(milliseconds) {
+	return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(milliseconds) || 0)));
+}
+
+async function context_management_wait_for_compaction_job(operationId, sessionId, ticket) {
+	const id = String(operationId || "").trim();
+	if (!/^acm_[a-f0-9]{32}$/i.test(id)) throw new Error("Backend returned an invalid compaction operation_id");
+	let lastProgress = "";
+	let transportFailures = 0;
+	for (;;) {
+		let operation;
+		try {
+			operation = await context_management_request("GET", "operations/" + encodeURIComponent(id), null, sessionId);
+			transportFailures = 0;
+		} catch (error) {
+			// A temporary browser/backend disconnect must not fail the maintenance ticket:
+			// the backend-owned job continues and can be queried after connectivity returns.
+			if (error && Number(error.status) > 0 && Number(error.status) < 500) throw error;
+			transportFailures++;
+			const delay = Math.min(30000, 1000 * Math.pow(2, Math.min(transportFailures - 1, 5)));
+			console.warn("[ACM] Compaction job status temporarily unavailable; retrying.", {
+				operation_id: id, consecutive_failures: transportFailures, retry_in_ms: delay, error: String(error && error.message || error)
+			});
+			await context_management_sleep(delay);
+			continue;
+		}
+		if (!operation || operation.operation_id !== id) throw new Error("Backend returned a mismatched compaction operation record");
+		if (operation.session_id && operation.session_id !== sessionId) throw new Error("Compaction operation belongs to a different Lite session");
+		if (operation.ticket && operation.ticket !== ticket) throw new Error("Compaction operation belongs to a different maintenance ticket");
+		const state = String(operation.status || "").toLowerCase();
+		if (state === "succeeded") {
+			const result = operation.result;
+			if (!result || result.status !== "compacted" || !result.compacted_state || typeof result.compacted_state !== "object" || Array.isArray(result.compacted_state)) {
+				throw new Error("Compaction job succeeded but did not contain a structured compacted_state");
+			}
+			const digest = String(operation.checkpoint_sha256 || "").trim();
+			if (!/^[a-f0-9]{64}$/i.test(digest)) throw new Error("Compaction job did not return a valid checkpoint_sha256");
+			if (result.checkpoint_sha256 && String(result.checkpoint_sha256).toLowerCase() !== digest.toLowerCase()) {
+				throw new Error("Compaction job result digest does not match its operation record");
+			}
+			return { operation: operation, result: result, checkpoint_sha256: digest };
+		}
+		if (["failed", "cancelled", "interrupted", "acknowledged"].includes(state)) {
+			const detail = String(operation.error || (state === "acknowledged" ? "The result was acknowledged before Lite saved its local checkpoint" : "No additional error details were returned"));
+			throw new Error("Backend compaction job " + state + ": " + detail);
+		}
+		if (!["queued", "running", "cancel_requested"].includes(state)) {
+			throw new Error("Backend returned an unknown compaction job state: " + (state || "<empty>"));
+		}
+		const progress = operation.progress && typeof operation.progress === "object" ? operation.progress : {};
+		const progressKey = JSON.stringify({ status: state, phase: progress.phase || "", calls: progress.completed_model_calls, active: progress.active_model_call });
+		if (progressKey !== lastProgress) {
+			console.info("[ACM] Backend compaction job progress:", { operation_id: id, status: state, progress: progress });
+			lastProgress = progressKey;
+		}
+		const pollDelay = Math.max(250, Math.min(30000, Number(operation.poll_after_ms) || 1000));
+		await context_management_sleep(pollDelay);
+	}
+}
+
+async function context_management_ack_compaction_job(meta, sessionId) {
+	if (!meta || !meta.compaction_operation_id || !meta.compaction_job_sha256 || meta.compaction_job_acknowledged) return false;
+	const route = "operations/" + encodeURIComponent(meta.compaction_operation_id) + "/ack";
+	try {
+		const result = await context_management_request("POST", route, {
+			checkpoint_sha256: meta.compaction_job_sha256,
+			ticket: meta.ticket
+		}, sessionId);
+		if (result && (result.status === "acknowledged" || result.already_acknowledged === true)) {
+			meta.compaction_job_acknowledged = true;
+			await context_management_save_pending(meta);
+			return true;
+		}
+		console.warn("[ACM] Backend did not confirm compaction-result acknowledgement; durable result remains available.", result);
+	} catch (error) {
+		// Acknowledgement is cleanup only. The verified local checkpoint and backend
+		// checkpoint record are authoritative, so do not block safe rollover here.
+		console.warn("[ACM] Could not acknowledge the completed compaction job; its backend result is retained.", error);
+	}
+	return false;
+}
+
 async function context_management_run(status, forceResume = false) {
 	if (context_management_maintenance_in_progress || !context_management_backend_available() || !context_management_supported) {
 		console.debug("[ACM] Maintenance runner not started: already running or backend unsupported.");
@@ -8173,11 +8262,56 @@ async function context_management_run(status, forceResume = false) {
 			const saved = await context_management_read_verified(meta.checkpoint_key, meta.checkpoint_sha256);
 			compactedState = saved.value;
 		} else {
-			const compacted = await context_management_request("POST", "compact", {
-				ticket: meta.ticket,
-				snapshot: await context_management_build_snapshot()
-			}, sessionId);
-			if (!compacted || compacted.status !== "compacted" || !compacted.compacted_state) throw new Error("Backend compaction did not return a structured state");
+			let compacted = null;
+			// A previously accepted backend-owned job is resumed by operation_id.
+			// If the backend restarted, begin() issues a new ticket; an old job is
+			// tied to the previous ticket and must not be mistaken for the new run.
+			if (meta.compaction_operation_id && meta.compaction_operation_ticket !== meta.ticket) {
+				console.warn("[ACM] Discarding stale compaction operation reference because the maintenance ticket changed.", {
+					old_operation_ticket: meta.compaction_operation_ticket, new_ticket: meta.ticket
+				});
+				delete meta.compaction_operation_id;
+				delete meta.compaction_operation_ticket;
+				delete meta.compaction_job_sha256;
+				delete meta.compaction_job_acknowledged;
+			}
+			if (meta.compaction_operation_id) {
+				const completed = await context_management_wait_for_compaction_job(
+					meta.compaction_operation_id, sessionId, meta.ticket
+				);
+				compacted = completed.result;
+				meta.compaction_job_sha256 = completed.checkpoint_sha256;
+				meta.compaction_job_status = "succeeded";
+				await context_management_save_pending(meta);
+			} else {
+				const submitted = await context_management_request("POST", "compact", {
+					ticket: meta.ticket,
+					snapshot: await context_management_build_snapshot()
+				}, sessionId);
+				if (submitted && submitted.status === "compacted" && submitted.compacted_state && typeof submitted.compacted_state === "object") {
+					// Compatibility with synchronous context-management backends.
+					compacted = submitted;
+				} else if (submitted && submitted.status === "accepted" && submitted.operation_id) {
+					// Current KoboldCpp backend: compaction runs as a durable background job.
+					meta.compaction_operation_id = String(submitted.operation_id);
+					meta.compaction_operation_ticket = meta.ticket;
+					meta.compaction_job_status = "accepted";
+					meta.stage = "compaction_submitted";
+					await context_management_save_pending(meta);
+					const completed = await context_management_wait_for_compaction_job(
+						meta.compaction_operation_id, sessionId, meta.ticket
+					);
+					compacted = completed.result;
+					meta.compaction_job_sha256 = completed.checkpoint_sha256;
+					meta.compaction_job_status = "succeeded";
+					await context_management_save_pending(meta);
+				} else {
+					throw new Error("Backend did not return a synchronous compacted state or an accepted compaction operation: " + JSON.stringify(submitted));
+				}
+			}
+			if (!compacted || compacted.status !== "compacted" || !compacted.compacted_state || typeof compacted.compacted_state !== "object" || Array.isArray(compacted.compacted_state)) {
+				throw new Error("Backend compaction did not return a structured state");
+			}
 			compactedState = compacted.compacted_state;
 			// The deferred user request is captured verbatim by Lite. Do not rely
 			// on model summarization to reconstruct or paraphrase this instruction.
@@ -8206,6 +8340,11 @@ async function context_management_run(status, forceResume = false) {
 			checkpoint_sha256: checkpoint.sha256,
 			verified: true
 		}, sessionId);
+		meta.stage = "checkpoint_registered";
+		await context_management_save_pending(meta);
+		// Release the backend's durable job result only after Lite has stored and
+		// read-back verified its checkpoint and the runtime has registered it.
+		await context_management_ack_compaction_job(meta, sessionId);
 		await context_management_request("POST", "complete", { ticket: meta.ticket }, sessionId);
 		meta.stage = "rollover_ready";
 		await context_management_save_pending(meta);
@@ -8417,19 +8556,30 @@ async function context_management_startup_recovery() {
 	let kcpp_stream_recovery_key = "";
 	function can_recover_kcpp_stream(error)
 	{
-		return !!(error && error.name !== "AbortError" &&
+		let request_was_aborted = !!(globalabortcontroller && globalabortcontroller.signal && globalabortcontroller.signal.aborted);
+		let request_is_pending = !!(pending_response_id && pending_response_id !== "-1");
+		return !!(error && error.name !== "AbortError" && !request_was_aborted && request_is_pending &&
 			custom_kobold_endpoint !== "" && is_using_kcpp_with_streaming() && lastcheckgenkey);
 	}
 	function finish_kcpp_recovered_response(response, apiFormat)
 	{
+		if(!response || typeof response !== "object" || Array.isArray(response)) return false;
 		last_response_obj = JSON.parse(JSON.stringify(response));
 		if(apiFormat === 2)
 		{
 			let result = response && response.results && response.results.length > 0 ? response.results[0] : null;
-			if(!result) return false;
-			synchro_polled_response = result.text || "";
+			if(!result || typeof result.text !== "string") return false;
+			synchro_polled_response = result.text;
 			synchro_polled_resptoolcalls = Array.isArray(result.tool_calls) && result.tool_calls.length ? result.tool_calls : null;
 			last_stop_reason = result.finish_reason || "";
+		}
+		else if(apiFormat === 3)
+		{
+			let choice = response && response.choices && response.choices.length > 0 ? response.choices[0] : null;
+			if(!choice || typeof choice.text !== "string") return false;
+			synchro_polled_response = choice.text;
+			synchro_polled_resptoolcalls = null;
+			last_stop_reason = choice.finish_reason || "";
 		}
 		else if(apiFormat === 4)
 		{
@@ -8451,9 +8601,10 @@ async function context_management_startup_recovery() {
 		else if(apiFormat === 8)
 		{
 			let normalized = normalize_oai_responses_output(response);
+			if(!Array.isArray(response.output) && typeof response.output_text !== "string") return false;
 			synchro_polled_response = normalized.text;
 			synchro_polled_resptoolcalls = normalized.tool_calls.length ? normalized.tool_calls : null;
-			last_stop_reason = normalized.tool_calls.length ? "tool_calls" : "stop";
+			last_stop_reason = normalized.tool_calls.length ? "tool_calls" : (response.status === "incomplete" ? "length" : "stop");
 		}
 		else
 		{
@@ -8468,61 +8619,105 @@ async function context_management_startup_recovery() {
 	{
 		let genkey = lastcheckgenkey;
 		if(!genkey || custom_kobold_endpoint === "") return false;
+		if(![2, 3, 4, 8].includes(Number(apiFormat))) return false;
+		apiFormat = Number(apiFormat);
 		if(kcpp_stream_recovery_promise && kcpp_stream_recovery_key === genkey)
 			return await kcpp_stream_recovery_promise;
 		kcpp_stream_recovery_key = genkey;
 		kcpp_stream_recovery_promise = (async () => {
 			let started = Date.now();
-			let delay = 500;
-			let maxWaitMs = 30 * 60 * 1000;
-			console.warn("KoboldCpp stream disconnected; waiting for the original generation to finish and reconnecting by genkey.", genkey, originalError);
-			while(Date.now() - started < maxWaitMs)
+			let delay = 750;
+			// The backend keeps running records until completion and retains completed
+			// responses for one hour. Allow extra time for long prompt processing and generation.
+			let maxWaitMs = 2 * 60 * 60 * 1000;
+			let generation_abort_controller = globalabortcontroller;
+			let generation_pending_response_id = pending_response_id;
+			function recovery_was_cancelled()
 			{
+				return lastcheckgenkey !== genkey || pending_response_id !== generation_pending_response_id ||
+					!pending_response_id || pending_response_id === "-1" || !!(generation_abort_controller &&
+					(generation_abort_controller.signal.aborted || globalabortcontroller !== generation_abort_controller));
+			}
+			console.warn("KoboldCpp stream disconnected; recovering the original full API response from generate/recover.", genkey, originalError);
+			async function request_json(url, options)
+			{
+				let controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
+				let timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+				if(controller) options.signal = controller.signal;
 				try
 				{
-					let controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
-					let timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
-					let options = {
+					let response = await fetch(apply_proxy_url(url), options);
+					if(!response.ok)
+					{
+						let body = "";
+						try { body = await response.text(); } catch(e) {}
+						let detail = "";
+						try { detail = JSON.parse(body).error || JSON.parse(body).state || ""; } catch(e) {}
+						let message = `KoboldCpp recovery request failed (${response.status} ${response.statusText}): ${body}`;
+						if(response.status === 404)
+							message = "KoboldCpp has no recovery record for this genkey. Confirm that keep_text_gen_on_disconnect was enabled and parallelrequests is 1; the backend creates recovery records only for eligible streaming requests.";
+						let error = new Error(message);
+						error.permanent = [400, 401, 403, 404, 405].includes(response.status);
+						throw error;
+					}
+					return await response.json();
+				}
+				finally
+				{
+					if(timeoutId) clearTimeout(timeoutId);
+				}
+			}
+			while(Date.now() - started < maxWaitMs)
+			{
+				if(recovery_was_cancelled())
+				{
+					let cancelled = new Error("Generation recovery was cancelled because the original request was aborted or superseded.");
+					cancelled.name = "AbortError";
+					throw cancelled;
+				}
+				try
+				{
+					let record = await request_json(custom_kobold_endpoint + koboldcpp_recover_endpoint, {
 						method: "POST",
 						headers: get_kobold_header(),
 						body: JSON.stringify({genkey:genkey}),
 						cache: "no-store"
-					};
-					if(controller) options.signal = controller.signal;
-					let response;
-					try {
-						response = await fetch(apply_proxy_url(custom_kobold_endpoint + koboldcpp_recover_endpoint), options);
-					} finally {
-						if(timeoutId) clearTimeout(timeoutId);
-					}
-					let record = await response.json();
+					});
+					if(!record || typeof record !== "object" || record.genkey !== genkey)
+						throw new Error("KoboldCpp generate/recover returned a record with a missing or mismatched genkey.");
+					if(record.api_format != null && Number(record.api_format) !== apiFormat)
+						throw new Error(`KoboldCpp recovery record API format mismatch: expected ${apiFormat}, received ${record.api_format}.`);
 					if(record.state === "completed")
-						return finish_kcpp_recovered_response(record.response, apiFormat);
-					if(record.state === "failed")
-						throw new Error(record.error || "The original generation failed before a recoverable response was produced.");
-					if(record.state === "not_found" || record.state === "invalid_request")
-						throw new Error("KoboldCpp no longer has a recovery record for this generation. It may have been aborted, expired, or the server restarted.");
-					if(record.state !== "running")
-						throw new Error("Unexpected generation recovery status: " + String(record.state));
-					if(apiFormat === 2 && typeof record.partial_text === "string" && record.partial_text !== "")
 					{
-						synchro_pending_stream = record.partial_text;
-						update_pending_stream_displays();
+						if(!record.response || typeof record.response !== "object" || Array.isArray(record.response))
+							throw new Error("KoboldCpp marked the generation completed but did not return the complete response object.");
+						if(record.response.error)
+							throw new Error("KoboldCpp generation completed with an API error: " + format_json_error(record.response.error));
+						if(!finish_kcpp_recovered_response(record.response, apiFormat))
+							throw new Error("The completed API response was retrieved, but the frontend could not restore its response structure.");
+						console.info("KoboldCpp full API response recovered successfully.", {genkey:genkey, api_format:apiFormat, state:record.state});
+						return true;
 					}
-					delay = 750;
+					if(record.state === "failed")
+						throw new Error("KoboldCpp could not retain the completed generation: " + (record.error || "unspecified recovery-store error"));
+					if(record.state !== "running")
+						throw new Error("KoboldCpp generate/recover returned an unexpected state: " + String(record.state));
+					// partial_text is intentionally not rendered or parsed here. It is the
+					// raw in-flight generation buffer, not the finalized API response; it
+					// may contain unparsed tool-call syntax or reasoning markers.
+					delay = 1000;
 				}
 				catch(error)
 				{
-					if(error && error.message && (error.message.includes("no longer has a recovery record") || error.message.startsWith("Unexpected generation") || error.message.includes("original generation failed")))
-						throw error;
-					// A temporary outage also affects the recovery request. Retry it
-					// independently; never submit the original prompt a second time.
-					console.debug("KoboldCpp recovery endpoint unavailable; retrying.", error);
+					if(error && error.name === "AbortError") throw error;
+					if(error && error.permanent) throw error;
+					if(error && error.message && (error.message.includes("mismatched genkey") || error.message.includes("API format mismatch") || error.message.includes("marked the generation completed") || error.message.includes("completed API response") || error.message.includes("completed with an API error") || error.message.includes("unexpected state") || error.message.includes("could not retain"))) throw error;
+					console.debug("KoboldCpp recovery polling failed temporarily; retrying.", error);
 				}
 				await new Promise(resolve => setTimeout(resolve, delay));
 				delay = Math.min(Math.round(delay * 1.7), 5000);
 			}
-			throw new Error("Timed out waiting for the original KoboldCpp generation to become recoverable.");
+			throw new Error("Timed out waiting for the original KoboldCpp generation recovery record to complete.");
 		})();
 		try {
 			return await kcpp_stream_recovery_promise;
@@ -8530,6 +8725,25 @@ async function context_management_startup_recovery() {
 			kcpp_stream_recovery_promise = null;
 			kcpp_stream_recovery_key = "";
 		}
+	}
+	async function handle_kcpp_stream_failure(apiFormat, originalError)
+	{
+		let error = originalError || new Error("KoboldCpp stream ended unexpectedly.");
+		if(can_recover_kcpp_stream(error))
+		{
+			try {
+				if(await recover_kcpp_stream_after_disconnect(apiFormat, error)) return true;
+			} catch(recoveryError) { error = recoveryError; }
+		}
+		if(error.name !== "AbortError")
+		{
+			flush_streaming_text();
+			msgbox("Error while submitting prompt: " + error);
+			on_error_feedback();
+		}
+		clear_poll_flags();
+		render_gametext();
+		return false;
 	}
 	function show_last_incomplete_kai_syncpoll_request()
 	{
@@ -8635,6 +8849,7 @@ async function context_management_startup_recovery() {
 	function kobold_api_stream_sse(sub_endpt,submit_payload)
 	{
 		synchro_pending_stream = "";
+		let native_stream_terminal_received = false;
 		let reqOpt =
 		{method: 'POST',
 		headers: get_kobold_header(),
@@ -8663,7 +8878,7 @@ async function context_management_startup_recovery() {
 
 		})
 		.then(resp => {
-			resp.body
+			return resp.body
 			.pipeThrough(new TextDecoderStream())
 			.pipeThrough(new TransformStream({
 				start(ctrl) {
@@ -8690,10 +8905,11 @@ async function context_management_startup_recovery() {
 					{
 						for (let event of chunk) {
 							if (event.event === 'message') {
-								synchro_pending_stream += event.data.token;
-								if(event.data.finish_reason=="stop")
+								if(typeof event.data.token === "string") synchro_pending_stream += event.data.token;
+								if(typeof event.data.finish_reason === "string" && event.data.finish_reason !== "")
 								{
-									last_stop_reason = "stop";
+									native_stream_terminal_received = true;
+									last_stop_reason = event.data.finish_reason;
 								}
 							}
 						}
@@ -8713,6 +8929,11 @@ async function context_management_startup_recovery() {
 				},
 				close() { //end of stream
 
+					if(resp.status !== 503 && !native_stream_terminal_received && can_recover_kcpp_stream(new Error("Native SSE closed without a terminal finish_reason event.")))
+					{
+						void handle_kcpp_stream_failure(2, new Error("Native SSE closed without a terminal finish_reason event."));
+						return;
+					}
 					let finish_actions = function()
 					{
 						synchro_polled_response = synchro_pending_stream;
@@ -8780,20 +9001,7 @@ async function context_management_startup_recovery() {
 				render_gametext();
 				return;
 			}
-			if(can_recover_kcpp_stream(error))
-			{
-				try {
-					if(await recover_kcpp_stream_after_disconnect(2, error)) return;
-				} catch(recoveryError) { error = recoveryError; }
-			}
-			if(error.name!="AbortError") //aborts are silent. slightly diff logic
-			{
-				flush_streaming_text();
-				msgbox("Error while submitting prompt: " + error);
-				on_error_feedback();
-			}
-			clear_poll_flags();
-			render_gametext();
+			await handle_kcpp_stream_failure(2, error);
 		});
 	}
 	/* split: src/api/openai/requests.js */
@@ -9039,6 +9247,7 @@ async function context_management_startup_recovery() {
 		let responses_stream_error = "";
 		let responses_stream_active = false;
 		let responses_stream_finished = false;
+		let oai_stream_terminal_received = false;
 		function stash_responses_output_item(item)
 		{
 			if(!item) return;
@@ -9105,7 +9314,7 @@ async function context_management_startup_recovery() {
 			}
 		})
 		.then(resp => {
-			resp.body
+			return resp.body
 			.pipeThrough(new TextDecoderStream())
 			.pipeThrough(new TransformStream({
 				start(ctrl) {
@@ -9150,6 +9359,7 @@ async function context_management_startup_recovery() {
 								let response_event = event.data;
 								if(response_event.type === "error" || response_event.type === "response.failed")
 								{
+									oai_stream_terminal_received = true;
 									responses_stream_error = format_json_error(response_event.error || response_event.response || response_event);
 									finish_responses_stream();
 								}
@@ -9176,6 +9386,7 @@ async function context_management_startup_recovery() {
 								}
 								else if(response_event.type === "response.completed" || response_event.type === "response.incomplete")
 								{
+									oai_stream_terminal_received = true;
 									last_response_obj = JSON.parse(JSON.stringify(response_event.response));
 									if(Array.isArray(response_event.response && response_event.response.output))
 									{
@@ -9360,13 +9571,10 @@ async function context_management_startup_recovery() {
 									oaiemulatecompletionscontent = "";
 								}
 
-								if(event.data.choices[0].finish_reason=="stop")
+								if(typeof event.data.choices[0].finish_reason === "string" && event.data.choices[0].finish_reason !== "")
 								{
-									last_stop_reason = "stop";
-								}
-								else if(event.data.choices[0].finish_reason=="tool_calls")
-								{
-									last_stop_reason = "tool_calls";
+									oai_stream_terminal_received = true;
+									last_stop_reason = event.data.choices[0].finish_reason;
 								}
 							}
 
@@ -9409,6 +9617,12 @@ async function context_management_startup_recovery() {
 					}
 				},
 				close() { //end of stream
+					if(!oai_stream_terminal_received && can_recover_kcpp_stream(new Error("OpenAI-compatible SSE closed without a terminal finish event.")))
+					{
+						let recoveryFormat = responses_stream_active ? 8 : 4;
+						void handle_kcpp_stream_failure(recoveryFormat, new Error("OpenAI-compatible SSE closed without a terminal finish event."));
+						return;
+					}
 					if(responses_stream_active)
 					{
 						finish_responses_stream();
@@ -9482,20 +9696,7 @@ async function context_management_startup_recovery() {
 				// cleared transient generation flags and queued maintenance.
 				return;
 			}
-			if(can_recover_kcpp_stream(error))
-			{
-				try {
-					if(await recover_kcpp_stream_after_disconnect(4, error)) return;
-				} catch(recoveryError) { error = recoveryError; }
-			}
-			if(error.name!="AbortError") //aborts are silent. slightly diff logic
-			{
-				flush_streaming_text();
-				msgbox("Error while submitting prompt: " + error);
-				on_error_feedback();
-			}
-			clear_poll_flags();
-			render_gametext();
+			await handle_kcpp_stream_failure(responses_stream_active ? 8 : 4, error);
 		});
 	}
 
