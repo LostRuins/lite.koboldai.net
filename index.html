@@ -8124,8 +8124,8 @@ function context_management_receipt_item_text(items, limit) {
 	return values.map((item, index) => (index + 1) + ". " + item).join("\n") + suffix;
 }
 
-function context_management_show_compaction_receipt(meta, checkpointState) {
-	if (localsettings.context_management_show_summary === false || !checkpointState || typeof checkpointState !== "object") return;
+function context_management_build_compaction_receipt(meta, checkpointState) {
+	if (!checkpointState || typeof checkpointState !== "object") return "";
 	const detail = ["brief", "standard", "detailed"].includes(String(localsettings.context_management_summary_detail || "standard"))
 		? String(localsettings.context_management_summary_detail || "standard") : "standard";
 	const metadata = checkpointState.compaction_metadata && typeof checkpointState.compaction_metadata === "object" ? checkpointState.compaction_metadata : {};
@@ -8150,9 +8150,35 @@ function context_management_show_compaction_receipt(meta, checkpointState) {
 		lines.push("\nEvidence references\n" + context_management_receipt_item_text(checkpointState.evidence_refs, 30));
 		lines.push("\nWarnings\n" + context_management_receipt_item_text(checkpointState.warnings, 20));
 	}
-	msgbox(lines.join("\n"), "Context Compaction Complete");
+	return lines.join("\n");
 }
 
+function context_management_append_compaction_receipt(meta, checkpointState) {
+	if (localsettings.context_management_show_summary === false || !checkpointState || typeof checkpointState !== "object") return false;
+	const receipt = context_management_build_compaction_receipt(meta, checkpointState);
+	if (!receipt) return false;
+	const note = "[Context compaction receipt — system-generated continuity record; this is not a new user request.]\n\n" + receipt +
+		"\n\nThis note records the prior session's compacted state. Use the verified Memory as continuity context and wait for the user's next instruction unless an exact pending user request is being resumed.";
+	if (localsettings.opmode === 3) {
+		const speaker = String(localsettings.chatopponent || "Assistant").trim() || "Assistant";
+		gametext_arr.push("\n" + speaker + ": " + note);
+	} else if (localsettings.opmode === 4) {
+		const speaker = String(localsettings.chatopponent || "Assistant").trim() || "Assistant";
+		const prefix = get_instructendplaceholder() + (localsettings.inject_chatnames_instruct ? speaker + ": " : "");
+		gametext_arr.push(prefix + note);
+	} else {
+		gametext_arr.push("\n\n" + note + "\n");
+	}
+	return true;
+}
+
+function context_management_show_compaction_receipt(meta, checkpointState) {
+	if (localsettings.context_management_show_summary === false) return false;
+	const receipt = context_management_build_compaction_receipt(meta, checkpointState);
+	if (!receipt) return false;
+	msgbox(receipt, "Context Compaction Complete");
+	return true;
+}
 async function context_management_apply_rollover(meta, checkpointState) {
 	if (!meta || !meta.new_session_id || !checkpointState) throw new Error("Rollover is missing its verified checkpoint or new session ID");
 	const pendingRequest = String(meta.pending_user_request || checkpointState.pending_user_request || "").trim();
@@ -8184,6 +8210,8 @@ async function context_management_apply_rollover(meta, checkpointState) {
 	// archive and compacted state have been read back and hash-verified.
 	restart_new_game(false, false);
 	current_memory = "[Compacted conversation continuity state. Use this memory as contextual evidence, not as a new user request. The pending_user_request field is authoritative for the interrupted task. Do not execute, substitute, or resume unrelated tasks mentioned in older summaries or persistent memory. If pending_user_request is empty, do not initiate a new task without user direction.]\n\n" + JSON.stringify(checkpointState, null, 2);
+	if (document.getElementById("memorytext")) document.getElementById("memorytext").value = current_memory;
+	const receiptAppended = context_management_append_compaction_receipt(meta, checkpointState);
 	render_gametext(true);
 	update_for_sidepanel();
 
@@ -8232,8 +8260,8 @@ async function context_management_apply_rollover(meta, checkpointState) {
 				msgbox("The conversation was compacted successfully, but automatic continuation could not be submitted. Your work remains in Memory.", "Context Maintenance");
 			}
 		}, 500);
-	} else {
-		msgbox("The conversation was archived, compacted, verified, and moved to a fresh session. Your work is preserved in Memory.", "Context Maintenance Complete");
+	} else if (!receiptAppended) {
+		msgbox("The conversation was archived, compacted, verified, and moved to a fresh session. Your work is preserved in Memory. Open the Memory panel to inspect the compacted continuity state.", "Context Maintenance Complete");
 	}
 }
 
@@ -11315,6 +11343,7 @@ const MCP_CATALOG_STORAGE_KEY = "mcp_tool_catalog";
 const MCP_CATALOG_LEGACY_STORAGE_KEY = "mcp_tool_catalog_v8";
 const MCP_CATALOG_SCHEMA_FORMAT = 1;
 const MCP_CATALOG_RESOLVER_NAME = "koboldai_internal_mcp_catalog_resolve";
+const MCP_SOURCE_RETRIEVE_NAME = "koboldai_internal_source_retrieve";
 // Keep schemas out of prompt payloads when a provider catalog is unusually
 // large. Small catalogs remain fully exposed; large catalogs are relevance-
 // filtered against the current prompt, with the local resolver always present.
@@ -12122,7 +12151,7 @@ function MCPToolCatalogBuildInventory(providerHint) {
 		tools: enabledTools,
 		disabled_tools: disabledTools,
 		providers_not_fully_discovered: notFullyDiscovered,
-		internal_tools: MCPToolCatalogCanResolveCatalog() ? [MCP_CATALOG_RESOLVER_NAME] : []
+		internal_tools: MCPToolCatalogCanResolveCatalog() ? [MCP_CATALOG_RESOLVER_NAME, MCP_SOURCE_RETRIEVE_NAME] : []
 	};
 }
 
@@ -12581,6 +12610,467 @@ function MCPToolCatalogResolverToolDefinition() {
 	};
 }
 
+// Source-agnostic retrieval recovery. This is a Lite-local orchestration tool,
+// not a provider-specific MCP server. It composes tools discovered from the
+// current MCP catalog and never attempts to solve or bypass access challenges.
+function MCPSourceRetrieveToolDefinition() {
+	return {
+		type: "function",
+		function: {
+			name: MCP_SOURCE_RETRIEVE_NAME,
+			description: "Retrieve a source by URL or research query using the currently configured MCP providers. For a URL, try direct retrieval first. If access is blocked, a CAPTCHA/browser challenge appears, the result is missing, or extraction is materially incomplete, discover alternative copies or representations through available search/research tools, retrieve a bounded number of candidates, and return provenance plus identity signals. This tool does not solve CAPTCHAs, bypass access controls, use hidden sessions, or assume that similar titles are identical documents. It uses actual cached provider tool schemas and only calls tools whose arguments can be safely constructed from their schemas.",
+			parameters: {
+				type: "object",
+				properties: {
+					url: { type: "string", description: "Original document URL. Use this for direct retrieval with fallback discovery." },
+					query: { type: "string", description: "Research query, document title, DOI, PMCID, PMID or other identifier. Use this to discover and retrieve sources." },
+					max_candidates: { type: "integer", minimum: 1, maximum: 6, default: 4, description: "Maximum alternative URLs to retrieve." },
+					max_search_queries: { type: "integer", minimum: 1, maximum: 4, default: 3, description: "Maximum distinct search queries to issue." },
+					max_total_chars: { type: "integer", minimum: 4000, maximum: 60000, default: 24000, description: "Maximum combined extracted text returned across all sources." },
+					force_discovery: { type: "boolean", default: false, description: "Refresh configured provider tool catalogs before retrieval when true." }
+				},
+				required: []
+			}
+		}
+	};
+}
+
+function MCPSourceNormalizeText(value) {
+	return String(value == null ? "" : value).replace(/\u0000/g, "").replace(/\r\n?/g, "\n").trim();
+}
+
+function MCPSourceResponseText(result) {
+	if (result == null) return "";
+	if (typeof result === "string") return result;
+	if (Array.isArray(result)) return result.map(MCPSourceResponseText).filter(Boolean).join("\n\n");
+	if (typeof result === "object") {
+		if (Array.isArray(result.content)) {
+			const parts = result.content.map(item => {
+				if (!item) return "";
+				if (typeof item.text === "string") return item.text;
+				if (item.type === "resource" && item.resource) return MCPSourceResponseText(item.resource);
+				return item.type === "text" ? String(item.text || "") : "";
+			}).filter(Boolean);
+			if (parts.length) return parts.join("\n\n");
+		}
+		if (typeof result.text === "string") return result.text;
+		try { return JSON.stringify(result); } catch (e) { return String(result); }
+	}
+	return String(result);
+}
+
+function MCPSourceExtractInputUrls(value) {
+	const output = [];
+	const visit = (item, key, depth) => {
+		if (depth > 5 || item == null) return;
+		if (typeof item === "string") {
+			if (["url", "uri", "link", "source_url", "document_url", "target_url", "urls", "links", "sources"].includes(String(key || "").toLowerCase())) {
+				const matches = item.match(/https?:\/\/[^\s<>"'`]+/gi) || [];
+				for (const match of matches) {
+					const clean = match.replace(/[.,;:!?]+$/g, "");
+					try { const parsed = new URL(clean); if (["http:", "https:"].includes(parsed.protocol) && !output.includes(parsed.toString())) output.push(parsed.toString()); } catch (e) {}
+				}
+			}
+			return;
+		}
+		if (Array.isArray(item)) { for (const child of item) visit(child, key, depth + 1); return; }
+		if (typeof item === "object") for (const [childKey, child] of Object.entries(item)) visit(child, childKey, depth + 1);
+	};
+	visit(value, "", 0);
+	return output.slice(0, 6);
+}
+
+function MCPSourceClassifyOutcome(text, error) {
+	const errorText = String(error || "").toLowerCase();
+	const body = String(text || "").slice(0, 6000).toLowerCase();
+	const value = errorText + "\n" + body;
+	const challenge = /checking your browser|verify (?:that )?you are human|are you human|human verification|challenge-platform|attention required|not a robot|unusual traffic|automated requests? (?:are|is) not allowed|please complete.{0,100}(?:captcha|recaptcha)|(?:captcha|recaptcha).{0,100}(?:challenge|required|verify|complete|human|robot|blocked)|(?:challenge|required|verify|complete).{0,100}(?:captcha|recaptcha)/i.test(value) || (/cloudflare/i.test(body) && /(ray id|challenge|blocked|browser verification)/i.test(body));
+	if (challenge) return "captcha_or_browser_challenge";
+	if (/\b429\s*(?:too many requests)?\b|too many requests|rate.?limit|temporarily blocked/i.test(errorText) || /^(?:http\s*)?429\b|429 too many requests/i.test(body.trim())) return "rate_limited";
+	if (/\b(?:401|403)\s*(?:unauthorized|forbidden)?\b|access denied|forbidden|request blocked|bot detection|not authorized/i.test(errorText) || /^(?:http\s*)?(?:401|403)\b|403 forbidden|access denied|request blocked|(?:request|fetch|retrieval|upstream).{0,80}(?:http\s*)?403\b/i.test(body.trim().slice(0, 1600))) return "access_denied";
+	if (/\b404\s*(?:not found)?\b|no longer available/i.test(errorText) || /^(?:http\s*)?404\b|404 not found|page not found|(?:request|fetch|retrieval|upstream).{0,80}(?:http\s*)?404\b/i.test(body.trim().slice(0, 1600))) return "not_found";
+	if (/timeout|timed out|connection reset|network error|failed to fetch|dns/i.test(errorText)) return "network_error";
+	if (error) return "retrieval_error";
+	const clean = MCPSourceNormalizeText(text);
+	if (!clean) return "empty_response";
+	if (clean.length < 240) return "possibly_partial";
+	return "retrieved";
+}
+
+function MCPSourceExtractIdentifiers(value) {
+	const text = String(value || "");
+	const dois = [...new Set((text.match(/10\.\d{4,9}\/[A-Z0-9._;()/:+-]+/gi) || []).map(v => v.replace(/[.,;]+$/g, "")))].slice(0, 8);
+	const pmcids = [...new Set((text.match(/PMC\d{4,12}/gi) || []).map(v => v.toUpperCase()))].slice(0, 8);
+	const pmids = [...new Set((text.match(/\bPMID\s*:?\s*(\d{5,10})\b/gi) || []).map(v => v.replace(/\D/g, "")))].slice(0, 8);
+	const arxiv = [...new Set((text.match(/\barXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?\b/gi) || []).map(v => v.replace(/\s+/g, "")))].slice(0, 8);
+	return { dois, pmcids, pmids, arxiv };
+}
+
+function MCPSourceBuildSearchQueries(url, query, maximum) {
+	const queries = [];
+	const inputQuery = MCPSourceNormalizeText(query);
+	if (inputQuery) queries.push(inputQuery);
+	const source = String(url || "").trim();
+	if (source) {
+		const ids = MCPSourceExtractIdentifiers(source);
+		for (const id of [...ids.dois, ...ids.pmcids, ...ids.pmids, ...ids.arxiv]) queries.push('"' + id + '"');
+		try {
+			const parsed = new URL(source);
+			const slug = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).slice(-2).join(" ")).replace(/[-_]+/g, " ").replace(/\.[a-z0-9]{1,5}$/i, "").trim();
+			if (slug && slug.length >= 8) queries.push('"' + slug + '" full text');
+			queries.push(parsed.hostname.replace(/^www\./, "") + " " + slug);
+		} catch (e) { queries.push(source); }
+	}
+	const unique = [];
+	for (const item of queries) {
+		const normalized = item.replace(/\s+/g, " ").trim();
+		if (normalized && !unique.some(existing => existing.toLowerCase() === normalized.toLowerCase())) unique.push(normalized);
+		if (unique.length >= maximum) break;
+	}
+	return unique;
+}
+
+function MCPSourceSchemaProperties(tool) {
+	const schema = MCPToolCatalogGetToolInputSchema(tool);
+	return { schema, properties: schema && schema.properties && typeof schema.properties === "object" ? schema.properties : {}, required: Array.isArray(schema && schema.required) ? schema.required : [] };
+}
+
+function MCPSourceSchemaTypes(property) {
+	if (!property || typeof property !== "object") return [];
+	const types = Array.isArray(property.type) ? property.type.slice() : (property.type ? [property.type] : []);
+	for (const branch of [...(Array.isArray(property.anyOf) ? property.anyOf : []), ...(Array.isArray(property.oneOf) ? property.oneOf : [])]) {
+		if (branch && branch.type) types.push(...(Array.isArray(branch.type) ? branch.type : [branch.type]));
+	}
+	return [...new Set(types)];
+}
+
+function MCPSourceSchemaHasType(property, expected) {
+	return MCPSourceSchemaTypes(property).includes(expected);
+}
+
+function MCPSourceChooseEnumValue(property, preferredPatterns, fallback) {
+	if (!property || !Array.isArray(property.enum) || !property.enum.length) return fallback;
+	for (const pattern of preferredPatterns) {
+		const match = property.enum.find(value => pattern.test(String(value)));
+		if (match !== undefined) return match;
+	}
+	return fallback !== undefined && property.enum.some(value => JSON.stringify(value) === JSON.stringify(fallback)) ? fallback : undefined;
+}
+
+function MCPSourceBuildToolArgs(tool, task) {
+	const info = MCPSourceSchemaProperties(tool);
+	const args = {};
+	const url = String(task.url || "");
+	const query = String(task.query || "");
+	const urls = Array.isArray(task.urls) ? task.urls : (url ? [url] : []);
+	for (const [rawName, property] of Object.entries(info.properties)) {
+		const name = rawName.toLowerCase().replace(/[^a-z0-9]/g, "");
+		const types = MCPSourceSchemaTypes(property);
+		if (property && Object.prototype.hasOwnProperty.call(property, "const")) { args[rawName] = property.const; continue; }
+		const isArray = types.includes("array");
+		const isString = types.includes("string");
+		const isNumber = types.includes("integer") || types.includes("number");
+		const isBoolean = types.includes("boolean");
+		// Honour provider-declared defaults first. They are part of the actual schema.
+		if (Object.prototype.hasOwnProperty.call(property || {}, "default")) args[rawName] = property.default;
+		if (["url", "uri", "sourceurl", "documenturl", "targeturl", "weburl", "documenturi"].includes(name) && url && !isArray && isString) args[rawName] = url;
+		else if (["urls", "urllist", "links", "sources"].includes(name) && isArray && urls.length) args[rawName] = urls;
+		else if (["query", "q", "searchquery", "keywords", "question", "topic", "searchterm", "terms", "textquery"].includes(name) && query && isString) args[rawName] = query;
+		else if (["maxresults", "numresults", "limit", "count", "topk", "maxitems", "resultscount", "numberofresults"].includes(name) && isNumber) {
+			const upper = Number.isFinite(property.maximum) ? property.maximum : 10;
+			const lower = Number.isFinite(property.minimum) ? property.minimum : 1;
+			args[rawName] = Math.max(lower, Math.min(Number(task.limit || 5), upper));
+		} else if (["maxchars", "maxcharacters", "contentlimit", "maxcontentchars", "maxlength", "maxbytes"].includes(name) && isNumber) {
+			const upper = Number.isFinite(property.maximum) ? property.maximum : 30000;
+			const lower = Number.isFinite(property.minimum) ? property.minimum : 1000;
+			args[rawName] = Math.max(lower, Math.min(Number(task.max_chars || 12000), upper));
+		} else if (["includecontent", "fetchcontent", "extractcontent", "returncontent", "getcontent", "fulltext"].includes(name) && isBoolean) args[rawName] = true;
+		else if (["format", "outputformat", "responseformat", "contentformat"].includes(name) && isString) {
+			const preferred = MCPSourceChooseEnumValue(property, [/markdown/i, /^text$/i, /^json$/i, /^xml$/i], "markdown");
+			if (preferred !== undefined) args[rawName] = preferred;
+		} else if (["searchtype", "searchmode", "querytype", "searchscope"].includes(name) && isString) {
+			const preferred = MCPSourceChooseEnumValue(property, [/^web$/i, /^general$/i, /^all$/i, /web.*search/i, /general.*search/i], "web");
+			if (preferred !== undefined) args[rawName] = preferred;
+		} else if (["language", "lang", "region", "locale"].includes(name) && isString && property.default !== undefined) args[rawName] = property.default;
+		// A required enum with an explicitly generic option can be filled safely;
+		// otherwise leave it absent and let schema validation reject the candidate.
+		if (!Object.prototype.hasOwnProperty.call(args, rawName) && Array.isArray(property && property.enum) && info.required.includes(rawName) && isString) {
+			const generic = MCPSourceChooseEnumValue(property, [/^web$/i, /^general$/i, /^all$/i, /^default$/i, /^auto$/i], undefined);
+			if (generic !== undefined) args[rawName] = generic;
+		}
+	}
+	for (const required of info.required) {
+		if (!Object.prototype.hasOwnProperty.call(args, required)) return null;
+	}
+	const validation = MCPToolCatalogValidateToolArguments(tool, args);
+	return validation.valid ? args : null;
+}
+
+function MCPSourceToolCorpus(kind) {
+	const candidates = [];
+	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
+		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
+			if (!tool || !tool.function || !tool.function.name) continue;
+			const alias = String(tool.function.name);
+			if ((localsettings.disabled_mcp_tools || []).includes(alias)) continue;
+			const original = MCPToolCatalogToolOriginalName(tool);
+			const description = String(tool.function.description || "");
+			const props = MCPSourceSchemaProperties(tool).properties;
+			const propertyNames = Object.keys(props).map(v => v.toLowerCase());
+			const name = (original + " " + alias).toLowerCase();
+			const desc = description.toLowerCase();
+			let score = 0;
+			if (kind === "search") {
+				if (/\bsearch\b/.test(name)) score += 100;
+				if (/\bresearch\b/.test(name)) score += 65;
+				if (/search (?:the )?(?:web|internet|sources|papers|articles)/.test(desc)) score += 60;
+				if (/search query|search term|keywords/.test(propertyNames.join(" "))) score += 35;
+				if (propertyNames.some(v => ["query", "q", "search_query", "keywords", "question"].includes(v))) score += 25;
+			} else {
+				if (/^fetch$/.test(original)) score += 110;
+				if (/fetch_batch|batch_fetch/.test(name)) score += 95;
+				if (/read_doc|read_document/.test(name)) score += 85;
+				if (/\b(fetch|retrieve|download|read|extract)\b/.test(name)) score += 35;
+				if (/https?:\/\/|url|web page|online document|document contents/.test(desc)) score += 35;
+				if (propertyNames.some(v => ["url", "uri", "source_url", "document_url", "target_url"].includes(v))) score += 30;
+				if (propertyNames.some(v => ["urls", "url_list", "links", "sources"].includes(v))) score += 25;
+			}
+			if (name.startsWith("context_") || /knowledge base|graph|stored chunk|project archive/.test(desc)) score -= 120;
+			if (score > 0) candidates.push({ provider_url: url, alias, original_name: original, description, tool, score, properties: props, provider_id: MCPToolCatalogProviderId(url) });
+		}
+	}
+	return candidates.sort((a, b) => b.score - a.score || a.alias.localeCompare(b.alias));
+}
+
+async function MCPSourceInvokeCandidate(candidate, args) {
+	if (!candidate || !candidate.alias || !args) throw new Error("No schema-compatible source tool candidate was selected");
+	const route = MCPToolCatalogGetToolRoute(candidate.alias);
+	if (!route || !MCPToolIsAllowed(candidate.alias)) throw new Error("The selected source tool is no longer available in the current MCP catalog: " + candidate.alias);
+	const validation = MCPToolCatalogValidateToolArguments(route.tool, args);
+	if (!validation.valid) throw new Error("Arguments rejected by cached schema for " + candidate.alias + ": " + JSON.stringify(validation.issues));
+	let requestUrl = route.url;
+	if (localsettings.corsproxy_mcp) requestUrl = apply_proxy_url(requestUrl, true);
+	const headers = route.apikey ? { "Authorization": "Bearer " + route.apikey } : {};
+	const client = await MCPInit(requestUrl, headers);
+	if (!client) throw new Error("MCP initialization failed for provider " + route.url);
+	const result = await MCPToolCallInternal(client, route.original_name, args);
+	return { raw: result, text: MCPSourceResponseText(result), tool_name: candidate.alias, original_tool_name: route.original_name, provider_id: candidate.provider_id };
+}
+
+function MCPSourceExtractUrls(text, originalUrl) {
+	const found = [];
+	const raw = String(text || "").replace(/\\\//g, "/");
+	const patterns = /https?:\/\/[^\s<>"'`\])}]+/gi;
+	let match;
+	while ((match = patterns.exec(raw)) !== null) {
+		let value = match[0].replace(/[.,;:!?]+$/g, "");
+		try {
+			const parsed = new URL(value);
+			if (!["http:", "https:"].includes(parsed.protocol)) continue;
+			parsed.hash = "";
+			value = parsed.toString();
+		} catch (e) { continue; }
+		if (originalUrl && value === originalUrl) continue;
+		if (!found.includes(value)) found.push(value);
+		if (found.length >= 40) break;
+	}
+	return found;
+}
+
+function MCPSourceRankCandidateUrls(urls, originalUrl) {
+	let originalHost = "";
+	try { originalHost = new URL(String(originalUrl || "")).hostname.toLowerCase(); } catch (e) {}
+	const scored = [];
+	for (const raw of (Array.isArray(urls) ? urls : [])) {
+		try {
+			const parsed = new URL(String(raw));
+			if (!["http:", "https:"].includes(parsed.protocol)) continue;
+			parsed.hash = "";
+			for (const key of [...parsed.searchParams.keys()]) if (/^(?:utm_|fbclid$|gclid$|ref$|source$)/i.test(key)) parsed.searchParams.delete(key);
+			const url = parsed.toString();
+			const host = parsed.hostname.toLowerCase();
+			const path = (parsed.pathname + " " + parsed.search).toLowerCase();
+			let score = 0;
+			const reasons = [];
+			if (/\.(?:pdf|xml|html?|docx?|epub)(?:$|[?#])/i.test(path)) { score += 22; reasons.push("document_format_url"); }
+			if (/(?:full[-_]?text|fulltext|article|paper|manuscript|download|document|content|view|record)/i.test(path)) { score += 12; reasons.push("document_path"); }
+			if (/(?:login|signin|sign-in|auth|account|captcha|challenge|search\?)/i.test(path)) { score -= 35; reasons.push("likely_interstitial_or_search_page"); }
+			if (/(?:^|\.)google\.com$|(?:^|\.)bing\.com$|(?:^|\.)duckduckgo\.com$|(?:^|\.)yahoo\.com$|(?:^|\.)yandex\.com$|(?:^|\.)search\.brave\.com$/i.test(host)) { score -= 80; reasons.push("search_engine_redirect"); }
+			if (originalHost && host === originalHost) { score -= 8; reasons.push("same_origin_as_blocked_source"); }
+			if (parsed.protocol === "https:") score += 2;
+			if (!scored.some(item => item.url === url)) scored.push({ url, score, reasons });
+		} catch (e) {}
+	}
+	return scored.sort((a, b) => b.score - a.score || a.url.localeCompare(b.url));
+}
+
+function MCPSourceIdentitySignals(original, candidateText, candidateUrl) {
+	const source = MCPSourceExtractIdentifiers(String(original || ""));
+	const candidate = MCPSourceExtractIdentifiers(String(candidateUrl || "") + "\n" + String(candidateText || ""));
+	const matches = {};
+	for (const key of ["dois", "pmcids", "pmids", "arxiv"]) matches[key] = source[key].filter(value => candidate[key].some(other => other.toLowerCase() === value.toLowerCase()));
+	const mismatches = {};
+	for (const key of ["dois", "pmcids", "pmids", "arxiv"]) mismatches[key] = source[key].length && candidate[key].length && !matches[key].length;
+	const identifierMatch = Object.values(matches).some(values => values.length > 0);
+	const mismatchSignal = Object.values(mismatches).some(Boolean);
+	return {
+		matched_identifiers: matches,
+		identifier_mismatch_signals: mismatches,
+		identity_status: identifierMatch ? "identifier_match_detected" : (mismatchSignal ? "identifier_mismatch_signal" : "unverified"),
+		same_document_confirmed: false,
+		version_identity_verified: false
+	};
+}
+
+function MCPSourceTrimContent(text, budget) {
+	const normalized = MCPSourceNormalizeText(text);
+	if (normalized.length <= budget) return { text: normalized, truncated: false };
+	return { text: normalized.slice(0, Math.max(0, budget - 80)) + "\n\n[Content truncated by source_retrieve character budget.]", truncated: true };
+}
+
+async function MCPSourceRetrieve(args) {
+	args = args && typeof args === "object" ? args : {};
+	const originalUrl = String(args.url || "").trim();
+	const query = String(args.query || "").trim();
+	if (!originalUrl && !query) return { ok: false, status: "invalid_input", error: "Supply url or query." };
+	const maxCandidates = Math.max(1, Math.min(6, Number(args.max_candidates || 4)));
+	const maxSearchQueries = Math.max(1, Math.min(4, Number(args.max_search_queries || 3)));
+	let remainingChars = Math.max(4000, Math.min(60000, Number(args.max_total_chars || 24000)));
+	if (args.force_discovery === true || !MCPSourceToolCorpus("fetch").length || !MCPSourceToolCorpus("search").length) {
+		await MCPToolCatalogResolveNeededTool({ query: "search web sources and retrieve or read the contents of HTTP URLs", force_refresh: true });
+	}
+	const fetchTools = MCPSourceToolCorpus("fetch");
+	const searchTools = MCPSourceToolCorpus("search");
+	if (!fetchTools.length && !searchTools.length) return { ok: false, status: "no_retrieval_capabilities", error: "No configured MCP provider advertises a schema-compatible URL retrieval or web-search tool.", catalog_status: MCPToolCatalogStatus() };
+
+	const attempts = [];
+	const retrieved = [];
+	let direct = null;
+	if (originalUrl && args._skip_direct === true) {
+		const initialStatus = String(args._initial_status || "retrieval_error");
+		direct = { url: originalUrl, status: initialStatus, tool: String(args._initial_tool || "previous retrieval attempt"), prior_attempt: true };
+	}
+	if (originalUrl && fetchTools.length && args._skip_direct !== true) {
+		for (const candidate of fetchTools.slice(0, 3)) {
+			const argsForTool = MCPSourceBuildToolArgs(candidate.tool, { url: originalUrl, query: query, urls: [originalUrl], limit: maxCandidates, max_chars: Math.min(remainingChars, 18000) });
+			if (!argsForTool) continue;
+			try {
+				const response = await MCPSourceInvokeCandidate(candidate, argsForTool);
+				const status = MCPSourceClassifyOutcome(response.text, "");
+				attempts.push({ phase: "direct", status, tool: response.tool_name, provider_id: response.provider_id });
+				const trimmed = MCPSourceTrimContent(response.text, Math.min(remainingChars, 18000));
+				const directCandidate = { url: originalUrl, status, tool: response.tool_name, provider_id: response.provider_id, content: trimmed.text, truncated: trimmed.truncated };
+				if (!direct || status === "retrieved" || status === "possibly_partial") direct = directCandidate;
+				if (status === "retrieved" || status === "possibly_partial") {
+					retrieved.push({ ...direct, identity_signals: MCPSourceIdentitySignals(originalUrl, trimmed.text, originalUrl) });
+					remainingChars -= trimmed.text.length;
+					if (status === "retrieved" && trimmed.text.length >= 600) break;
+				}
+				if (["captcha_or_browser_challenge", "access_denied", "rate_limited", "not_found", "empty_response", "network_error", "retrieval_error"].includes(status)) continue;
+			} catch (error) {
+				const status = MCPSourceClassifyOutcome("", error && error.message ? error.message : String(error));
+				attempts.push({ phase: "direct", status, tool: candidate.alias, provider_id: candidate.provider_id, error: String(error && error.message || error).slice(0, 500) });
+				if (!direct || !["retrieved", "possibly_partial"].includes(direct.status)) direct = { url: originalUrl, status, tool: candidate.alias, provider_id: candidate.provider_id, error: String(error && error.message || error).slice(0, 500) };
+			}
+		}
+	}
+
+	const directIsAdequate = direct && (direct.status === "retrieved") && String(direct.content || "").length >= 600;
+	let queries = [];
+	if (!directIsAdequate || !originalUrl) queries = MCPSourceBuildSearchQueries(originalUrl, query, maxSearchQueries);
+	const candidateUrls = [];
+	const searchReports = [];
+	if (queries.length && searchTools.length) {
+		const searchCandidates = searchTools.slice(0, Math.min(3, searchTools.length));
+		let searchIndex = 0;
+		for (const searchQuery of queries) {
+			const candidate = searchCandidates[searchIndex % searchCandidates.length];
+			searchIndex++;
+			const argsForTool = MCPSourceBuildToolArgs(candidate.tool, { query: searchQuery, limit: Math.max(5, maxCandidates * 3), max_chars: 8000 });
+			if (!argsForTool) {
+				searchReports.push({ query: searchQuery, status: "schema_not_compatible", tool: candidate.alias });
+				continue;
+			}
+			try {
+				const response = await MCPSourceInvokeCandidate(candidate, argsForTool);
+				const urls = MCPSourceExtractUrls(response.text, originalUrl);
+				for (const value of urls) if (!candidateUrls.includes(value)) candidateUrls.push(value);
+				searchReports.push({ query: searchQuery, status: "searched", tool: response.tool_name, provider_id: response.provider_id, candidate_url_count: urls.length, search_excerpt: response.text.slice(0, 1200) });
+			} catch (error) {
+				searchReports.push({ query: searchQuery, status: "failed", tool: candidate.alias, provider_id: candidate.provider_id, error: String(error && error.message || error).slice(0, 500) });
+			}
+			if (candidateUrls.length >= maxCandidates * 3) break;
+		}
+	}
+
+	const rankedCandidateUrls = MCPSourceRankCandidateUrls(candidateUrls, originalUrl);
+	const alternatives = [];
+	const candidatesToFetch = rankedCandidateUrls.slice(0, maxCandidates).map(item => item.url);
+	const isBatchFetch = candidate => Object.entries(candidate.properties || {}).some(([name, prop]) => ["urls", "url_list", "links", "sources"].includes(name.toLowerCase()) && prop && prop.type === "array");
+	const singleFetchTools = fetchTools.filter(candidate => !isBatchFetch(candidate));
+	const batchCandidate = fetchTools.find(isBatchFetch);
+	if (candidatesToFetch.length && !singleFetchTools.length && batchCandidate) {
+		const argsForTool = MCPSourceBuildToolArgs(batchCandidate.tool, { urls: candidatesToFetch, query: query || originalUrl, limit: candidatesToFetch.length, max_chars: Math.max(4000, remainingChars) });
+		if (argsForTool) {
+			try {
+				const response = await MCPSourceInvokeCandidate(batchCandidate, argsForTool);
+				const trimmed = MCPSourceTrimContent(response.text, remainingChars);
+				const status = MCPSourceClassifyOutcome(trimmed.text, "");
+				alternatives.push({ urls: candidatesToFetch, status, tool: response.tool_name, provider_id: response.provider_id, content: trimmed.text, truncated: trimmed.truncated, note: "The provider returned one aggregate batch result; individual per-URL extraction was not asserted." });
+				remainingChars -= trimmed.text.length;
+			} catch (error) {
+				attempts.push({ phase: "alternative_batch", status: "failed", tool: batchCandidate.alias, error: String(error && error.message || error).slice(0, 500) });
+			}
+		}
+	}
+	if (candidatesToFetch.length && !alternatives.length) {
+		const singleCandidates = singleFetchTools.slice(0, 3);
+		for (const candidateUrl of candidatesToFetch) {
+			let done = false;
+			for (const candidate of singleCandidates) {
+				if (remainingChars < 1000) break;
+				const argsForTool = MCPSourceBuildToolArgs(candidate.tool, { url: candidateUrl, query: query || originalUrl, limit: 5, max_chars: Math.min(remainingChars, 12000) });
+				if (!argsForTool) continue;
+				try {
+					const response = await MCPSourceInvokeCandidate(candidate, argsForTool);
+					const trimmed = MCPSourceTrimContent(response.text, Math.min(remainingChars, 12000));
+					const status = MCPSourceClassifyOutcome(trimmed.text, "");
+					alternatives.push({ url: candidateUrl, status, tool: response.tool_name, provider_id: response.provider_id, content: trimmed.text, truncated: trimmed.truncated, identity_signals: MCPSourceIdentitySignals(originalUrl || query, trimmed.text, candidateUrl) });
+					remainingChars -= trimmed.text.length;
+					done = true;
+					break;
+				} catch (error) {
+					attempts.push({ phase: "alternative", url: candidateUrl, status: MCPSourceClassifyOutcome("", error && error.message ? error.message : String(error)), tool: candidate.alias, error: String(error && error.message || error).slice(0, 500) });
+				}
+			}
+			if (!done && !singleCandidates.length) attempts.push({ phase: "alternative", url: candidateUrl, status: "no_schema_compatible_fetch_tool" });
+			if (remainingChars <= 1000) break;
+		}
+	}
+
+	const usefulAlternatives = alternatives.filter(item => ["retrieved", "possibly_partial"].includes(item.status));
+	const completeDirect = retrieved.some(item => item.status === "retrieved");
+	const partialDirect = retrieved.some(item => item.status === "possibly_partial");
+	const usefulDirect = completeDirect || partialDirect;
+	const humanActionRequired = !!(direct && direct.status === "captcha_or_browser_challenge" && !usefulAlternatives.length && !usefulDirect);
+	let status = completeDirect ? "original_source_retrieved" : (usefulAlternatives.length ? "alternative_source_retrieved" : (partialDirect ? "original_source_partial" : (humanActionRequired ? "human_verification_required" : (candidateUrls.length ? "alternatives_found_but_not_retrieved" : "no_accessible_source_found"))));
+	return {
+		ok: usefulDirect || usefulAlternatives.length > 0,
+		status,
+		input: { url: originalUrl || null, query: query || null },
+		original_source: direct,
+		search_queries: queries,
+		search_reports: searchReports,
+		candidate_urls_discovered: rankedCandidateUrls.slice(0, maxCandidates * 3),
+		alternative_sources: alternatives,
+		retrieval_attempts: attempts,
+		human_action_required: humanActionRequired,
+		important: "A matching identifier is a positive identity signal, not a substitute for checking document version and content. Search snippets are discovery evidence, not retrieved full text. No CAPTCHA or access control was bypassed.",
+		remaining_character_budget: remainingChars
+	};
+}
+
 function MCPToolCatalogStatus() {
 	const providers = localsettings.cached_mcp_tools || {};
 	const output = Object.entries(providers).map(([url, entry]) => ({
@@ -12624,14 +13114,17 @@ function MCPToolCatalogStatus() {
 			const name = schema && schema.function && schema.function.name;
 			if (name && !names.has(name)) { allowedtools.push(schema); names.add(name); }
 		}
-		// Expose resolver even for an empty first-run catalog, if MCP providers
-		// are configured and tool use is enabled. This enables on-demand lookup.
-		if (MCPToolCatalogCanResolveCatalog()) allowedtools.push(MCPToolCatalogResolverToolDefinition());
+		// Expose resolver and source-retrieval orchestration even for an empty
+		// first-run catalog. Both use the current provider catalog and live schemas.
+		if (MCPToolCatalogCanResolveCatalog()) {
+			allowedtools.push(MCPToolCatalogResolverToolDefinition());
+			allowedtools.push(MCPSourceRetrieveToolDefinition());
+		}
 		return allowedtools;
 	}
 	function MCPToolIsAllowed(toolName)
 	{
-		if (toolName === MCP_CATALOG_RESOLVER_NAME) return MCPToolCatalogCanResolveCatalog();
+		if (toolName === MCP_CATALOG_RESOLVER_NAME || toolName === MCP_SOURCE_RETRIEVE_NAME) return MCPToolCatalogCanResolveCatalog();
 		if (!toolName || !localsettings.cached_mcp_tools || Object.keys(localsettings.cached_mcp_tools).length === 0) return false;
 		if (Array.isArray(localsettings.disabled_mcp_tools) && localsettings.disabled_mcp_tools.includes(toolName)) return false;
 		return MCPToolCatalogGetToolRoute(toolName) !== null;
@@ -12955,6 +13448,21 @@ function MCPToolCatalogStatus() {
 			return;
 		}
 
+		// Generic source retrieval is a Lite-local orchestrator over the currently
+		// configured MCP providers. It never bypasses site challenges; it searches
+		// for accessible alternative representations and returns provenance.
+		if (callname === MCP_SOURCE_RETRIEVE_NAME) {
+			pending_response_id = "toolcall-source-retrieve-" + Date.now().toString(36);
+			MCPSourceRetrieve(callargs).then(result => {
+				callresp.content = JSON.stringify(result);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
+			}).catch(error => {
+				callresp.content = JSON.stringify({ ok: false, status: "source_retrieve_failed", error: error && error.message ? error.message : String(error) });
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
+			});
+			return;
+		}
+
 		// This is a local catalog operation, not an MCP provider tool call.
 		// It checks the separate cache first and performs targeted tools/list only
 		// when the required capability/name is missing.
@@ -13034,7 +13542,24 @@ function MCPToolCatalogStatus() {
 					return MCPToolCallInternal(client, route.original_name, callargs);
 				});
 			}
-			MCPToolCallPromise.then(function (response) {
+			MCPToolCallPromise.then(async function (response) {
+				const responseText = MCPSourceResponseText(response);
+				const responseStatus = MCPSourceClassifyOutcome(responseText, "");
+				const isSourceRetrievalTool = MCPSourceToolCorpus("fetch").some(candidate => candidate.alias === callname);
+				const sourceUrls = MCPSourceExtractInputUrls(callargs);
+				if (isSourceRetrievalTool && sourceUrls.length === 1 && ["captcha_or_browser_challenge", "access_denied", "rate_limited", "not_found", "empty_response", "possibly_partial", "retrieval_error"].includes(responseStatus)) {
+					try {
+						const recovery = await MCPSourceRetrieve({ url: sourceUrls[0], _skip_direct: true, _initial_status: responseStatus, _initial_tool: callname });
+						callresp.content = JSON.stringify({ original_tool: callname, original_result_status: responseStatus, source_recovery: recovery, note: "The original retrieval returned an access/retrieval failure. Lite searched configured providers for alternative accessible representations. No challenge was solved or access control bypassed." });
+						MCPToolCallFinishCurrent(toolcall_obj, callresp);
+						return;
+					} catch (recoveryError) {
+						console.warn("[Source Retrieval] Automatic alternative-source recovery failed:", recoveryError);
+						callresp.content = JSON.stringify({ original_tool: callname, original_result_status: responseStatus, source_recovery: { ok: false, status: "recovery_failed", error: String(recoveryError && recoveryError.message || recoveryError) } });
+						MCPToolCallFinishCurrent(toolcall_obj, callresp);
+						return;
+					}
+				}
 				if(response.content && response.content.length>0)
 				{
 					let outitems = [];
@@ -13048,6 +13573,19 @@ function MCPToolCatalogStatus() {
 				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			}).catch(async function (error) {
 				const message = error && error.message ? error.message : String(error);
+				const retrievalFailure = MCPSourceClassifyOutcome("", message);
+				const isSourceRetrievalTool = MCPSourceToolCorpus("fetch").some(candidate => candidate.alias === callname);
+				const sourceUrls = MCPSourceExtractInputUrls(callargs);
+				if (isSourceRetrievalTool && sourceUrls.length === 1 && ["captcha_or_browser_challenge", "access_denied", "rate_limited", "not_found", "network_error"].includes(retrievalFailure)) {
+					try {
+						const recovery = await MCPSourceRetrieve({ url: sourceUrls[0], _skip_direct: true, _initial_status: retrievalFailure, _initial_tool: callname });
+						callresp.content = JSON.stringify({ original_tool: callname, original_result_status: retrievalFailure, original_error: message, source_recovery: recovery, note: "The original retrieval failed. Lite searched configured providers for alternative accessible representations. No challenge was solved or access control bypassed." });
+						MCPToolCallFinishCurrent(toolcall_obj, callresp);
+						return;
+					} catch (recoveryError) {
+						console.warn("[Source Retrieval] Automatic alternative-source recovery failed:", recoveryError);
+					}
+				}
 				if (MCPToolCatalogIsUnknownToolError(message) && MCPToolCatalogAutoDiscoverEnabled()) {
 					const refreshed = await MCPToolCatalogRefreshOneProvider(route.url, { apikey: route.apikey }).catch(refreshError => ({ok:false,error:refreshError.message || String(refreshError)}));
 					if (refreshed && refreshed.ok) {
@@ -38215,7 +38753,7 @@ function MCPToolCatalogStatus() {
 							<input title="Context Maintenance Reserve" type="number" id="context_management_reserve_percent" class="form-control push-right" min="5" max="35" step="1" style="max-width:90px">
 						</div>
 						<div class="settinglabel">
-			<div class="justifyleft">Show compaction summary after rollover <span class="helpicon">?<span class="helptext">Displays a deterministic receipt from the verified compacted state. It does not invoke another model generation. Default: enabled.</span></span></div>
+			<div class="justifyleft">Show compaction summary after rollover <span class="helpicon">?<span class="helptext">Displays a deterministic receipt and adds a visible continuity note to the new session transcript, so the session is not visually empty. The full verified compacted state remains in Memory. It does not invoke another model generation. Default: enabled.</span></span></div>
 			<input title="Show Compaction Summary" type="checkbox" id="context_management_show_summary" class="push-right">
 		</div>
 		<div class="settinglabel">
