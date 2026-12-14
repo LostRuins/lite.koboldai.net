@@ -8556,6 +8556,13 @@ async function context_management_startup_recovery() {
 	let kcpp_stream_recovery_key = "";
 	function can_recover_kcpp_stream(error)
 	{
+		// Recovery is only valid after a streaming generation has actually entered
+		// KoboldCpp's handle_request path. Explicit HTTP rejections (especially 503
+		// while the ACM worker owns modelbusy) happen before recovery_store.begin().
+		// Do not turn those rejections into a misleading generate/recover 404.
+		let httpStatus = Number(error && error.httpStatus || 0);
+		if(error && (error.recoveryNotEligible || error.contextMaintenance)) return false;
+		if(httpStatus >= 400 && httpStatus < 600) return false;
 		let request_was_aborted = !!(globalabortcontroller && globalabortcontroller.signal && globalabortcontroller.signal.aborted);
 		let request_is_pending = !!(pending_response_id && pending_response_id !== "-1");
 		return !!(error && error.name !== "AbortError" && !request_was_aborted && request_is_pending &&
@@ -8738,7 +8745,16 @@ async function context_management_startup_recovery() {
 		if(error.name !== "AbortError")
 		{
 			flush_streaming_text();
-			msgbox("Error while submitting prompt: " + error);
+			let displayError = error;
+			if(Number(error.httpStatus) === 503)
+			{
+				const detail = error.httpPayload && error.httpPayload.detail;
+				const detailType = detail && detail.type ? String(detail.type) : "";
+				const detailMessage = detail && detail.msg ? String(detail.msg) : String(error.message || error);
+				if(detailType === "service_unavailable")
+					displayError = detailMessage + " The request was rejected before generation started, so no generation recovery record exists. Retry after the backend becomes available.";
+			}
+			msgbox("Error while submitting prompt: " + displayError);
 			on_error_feedback();
 		}
 		clear_poll_flags();
@@ -8873,7 +8889,14 @@ async function context_management_startup_recovery() {
 					maintenanceError.contextMaintenance = true;
 					throw maintenanceError;
 				}
-				throw new Error(`Error occurred while SSE streaming: ${x.statusText} - ${errorBody}`);
+				const detail = errorPayload && errorPayload.detail && typeof errorPayload.detail === "object" ? errorPayload.detail : null;
+				const detailMessage = detail && typeof detail.msg === "string" ? detail.msg :
+					(errorPayload && (errorPayload.error || errorPayload.message) ? String(errorPayload.error || errorPayload.message) : "");
+				const rejected = new Error(detailMessage ? `${detailMessage} (HTTP ${x.status} ${x.statusText})` : `Error occurred while SSE streaming: ${x.statusText} - ${errorBody}`);
+				rejected.httpStatus = Number(x.status || 0);
+				rejected.httpPayload = errorPayload;
+				rejected.recoveryNotEligible = true;
+				throw rejected;
 			});
 
 		})
