@@ -4725,6 +4725,9 @@ Current version indicated by LITEVER below.
 		mcp_tool_catalog_max_schema_chars: 40000, //combined serialized schema character budget per generation
 		mcp_tool_catalog_task_text_chars: 12000, //recent prompt characters considered for tool relevance matching
 		mcp_tool_catalog_max_discovery_pages: 100, //tools/list pagination safety limit per provider
+		mcp_tool_catalog_negative_cache_enabled: true, //cache successful full-scan misses
+		mcp_tool_catalog_negative_cache_seconds: 600, //successful negative lookup TTL
+		mcp_tool_catalog_failure_cooldown_seconds: 60, //0 disables failed-discovery throttling
 		cached_mcp_tools: {}, //key is url, value is tools array
 		disabled_mcp_tools: [], //maintain a list of unwanted tools that was deselected
 		max_display_chars: 0, //unlimited. otherwise, char limit for rendering
@@ -11357,12 +11360,28 @@ function MCPToolCatalogAutoDiscoverEnabled() {
 }
 function MCPToolCatalogUpdateSettingsUI() {
 	const enabled = !!document.getElementById("mcp_tool_catalog_enabled")?.checked;
-	for (const id of ["mcp_tool_catalog_discover_missing", "mcp_tool_catalog_max_exposed_tools", "mcp_tool_catalog_max_schema_chars", "mcp_tool_catalog_task_text_chars", "mcp_tool_catalog_max_discovery_pages"]) {
+	for (const id of ["mcp_tool_catalog_discover_missing", "mcp_tool_catalog_max_exposed_tools", "mcp_tool_catalog_max_schema_chars", "mcp_tool_catalog_task_text_chars", "mcp_tool_catalog_max_discovery_pages", "mcp_tool_catalog_negative_cache_enabled", "mcp_tool_catalog_failure_cooldown_seconds"]) {
 		const control = document.getElementById(id);
 		if (control) control.disabled = !enabled;
 	}
+	const negativeEnabled = !!document.getElementById("mcp_tool_catalog_negative_cache_enabled")?.checked;
+	const negativeTtl = document.getElementById("mcp_tool_catalog_negative_cache_seconds");
+	if (negativeTtl) negativeTtl.disabled = !enabled || !negativeEnabled;
 	MCPToolCatalogRenderSettingsStatus();
 }
+function MCPToolCatalogClearResolverLookupCaches(clearMissing, clearFailed) {
+	return MCPToolCatalogLoadCatalog().then(async catalog => {
+		if (clearMissing) catalog.missing_lookups = {};
+		if (clearFailed) catalog.failed_lookups = {};
+		mcp_tool_catalog_data = catalog;
+		await MCPToolCatalogSaveCatalog(localsettings.cached_mcp_tools || {}, { force: true });
+		return true;
+	}).catch(error => {
+		console.warn("[MCP Catalog] Could not clear lookup cooldown state after settings change:", error);
+		return false;
+	});
+}
+
 function MCPToolCatalogRenderSettingsStatus() {
 	const target = document.getElementById("mcp_tool_catalog_status");
 	if (!target) return;
@@ -11370,7 +11389,9 @@ function MCPToolCatalogRenderSettingsStatus() {
 	const state = status.enabled ? "Enabled" : "Disabled (legacy settings cache remains available)";
 	const detail = status.provider_count + " providers · " + status.tool_count + " cached tools";
 	const injection = status.schema_injection_enabled ? "Schema injection: On" : "Schema injection: Off";
-	target.textContent = "Persistent catalog: " + state + " · " + detail + " · " + injection + (status.cache_error ? " · Cache warning: " + status.cache_error : "");
+	const negative = status.negative_cache_enabled ? "Negative cache: " + status.negative_cache_seconds + "s" : "Negative cache: Off";
+	const cooldown = status.failure_cooldown_seconds > 0 ? "Failure cooldown: " + status.failure_cooldown_seconds + "s" : "Failure cooldown: Off";
+	target.textContent = "Persistent catalog: " + state + " · " + detail + " · " + injection + " · " + negative + " · " + cooldown + (status.cache_error ? " · Cache warning: " + status.cache_error : "");
 }
 
 function MCPToolCatalogClone(value) {
@@ -11904,12 +11925,161 @@ function MCPToolCatalogSearch(query, providerHint, exactName) {
 			if (score > 0) output.push({
 				provider_url: url, provider_id: providerId, server_identity: identity,
 				alias, original_name: original, description, score,
+				argument_schema: MCPToolCatalogClone((tool && tool._mcp && tool._mcp.input_schema) || (tool && tool.function && tool.function.parameters) || { type: "object", properties: {} }),
 				disabled: Array.isArray(localsettings.disabled_mcp_tools) && localsettings.disabled_mcp_tools.includes(alias),
 				discovery_status: String(entry.discovery_status || "complete")
 			});
 		}
 	}
 	return output.sort((a, b) => b.score - a.score).slice(0, 12);
+}
+
+// Resolve a model-requested name that is not advertised verbatim to nearby
+// provider names, e.g. fetch_content -> fetch or web_fetch. This only stages
+// the provider's real schema; it never rewrites arguments or executes a call.
+function MCPToolCatalogAllProvidersDiscovered(providerHint) {
+	const configured = MCPToolCatalogConfiguredProviderEntries(providerHint);
+	if (!configured.length) return false;
+	const cached = localsettings.cached_mcp_tools || {};
+	return configured.every(([url]) => cached[url] && cached[url].discovery_status === "complete");
+}
+
+function MCPToolCatalogNormalizeNameTokens(value) {
+	const text = String(value || "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
+	return text.split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function MCPToolCatalogNameEditSimilarity(left, right) {
+	const a = String(left || "");
+	const b = String(right || "");
+	if (!a || !b) return 0;
+	if (a === b) return 1;
+	if (a.length > 80 || b.length > 80) return 0;
+	let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+	for (let i = 1; i <= a.length; i++) {
+		const current = [i];
+		for (let j = 1; j <= b.length; j++) {
+			current[j] = Math.min(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+		}
+		previous = current;
+	}
+	return 1 - previous[b.length] / Math.max(a.length, b.length);
+}
+
+function MCPToolCatalogGetNameCandidateCorpus(providerHint) {
+	const output = [];
+	const hint = String(providerHint || "").toLowerCase();
+	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
+		const providerId = MCPToolCatalogProviderId(url);
+		const identity = MCPToolCatalogProviderIdentity(url);
+		if (hint && !String(url).toLowerCase().includes(hint) && !String(providerId).toLowerCase().includes(hint) && !String(identity).toLowerCase().includes(hint)) continue;
+		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
+			if (!tool || !tool.function || !tool.function.name) continue;
+			const alias = String(tool.function.name);
+			const original = MCPToolCatalogToolOriginalName(tool);
+			const legacyAliases = tool && tool._mcp && Array.isArray(tool._mcp.legacy_aliases) ? tool._mcp.legacy_aliases.map(String) : [];
+			const description = String(tool.function.description || tool.function.title || "").replace(/\s+/g, " ").trim();
+			const nameTokens = [...new Set([...MCPToolCatalogNormalizeNameTokens(original), ...MCPToolCatalogNormalizeNameTokens(alias)])];
+			const disabled = Array.isArray(localsettings.disabled_mcp_tools) && localsettings.disabled_mcp_tools.includes(alias);
+			output.push({
+				provider_url: url, provider_id: providerId, server_identity: identity,
+				alias, original_name: original, legacy_aliases: legacyAliases, description,
+				name_tokens: nameTokens, disabled,
+				argument_schema: MCPToolCatalogClone((tool && tool._mcp && tool._mcp.input_schema) || (tool && tool.function && tool.function.parameters) || { type: "object", properties: {} })
+			});
+		}
+	}
+	return output;
+}
+
+function MCPToolCatalogScoreNameAlternative(requestedName, candidate) {
+	const generic = new Set(["tool", "tools", "mcp", "content", "data", "result", "results", "info", "information", "operation", "function", "call", "api", "the", "a", "an"]);
+	const requestedTokens = MCPToolCatalogNormalizeNameTokens(requestedName).filter(token => !generic.has(token));
+	const candidateTokens = candidate.name_tokens || MCPToolCatalogNormalizeNameTokens(candidate.original_name || candidate.alias);
+	const requestedCompact = requestedTokens.join("");
+	const candidateCompact = MCPToolCatalogNormalizeNameTokens(candidate.original_name || candidate.alias).join("");
+	if (!requestedTokens.length || !candidateTokens.length) return null;
+	let matched = 0;
+	let namePoints = 0;
+	const matchReasons = [];
+	for (const token of requestedTokens) {
+		let best = 0;
+		let reason = "";
+		for (const nameToken of candidateTokens) {
+			if (nameToken === token) { best = Math.max(best, 1); reason = "exact name token: " + token; }
+			else if (Math.min(nameToken.length, token.length) >= 4 && (nameToken.startsWith(token) || token.startsWith(nameToken))) { best = Math.max(best, 0.82); reason = "name prefix: " + token; }
+			else if (Math.min(nameToken.length, token.length) >= 5) {
+				const similarity = MCPToolCatalogNameEditSimilarity(token, nameToken);
+				if (similarity >= 0.72 && similarity * 0.78 > best) { best = similarity * 0.78; reason = "similar name token: " + token; }
+			}
+		}
+		if (best > 0) { matched++; namePoints += best * 30; matchReasons.push(reason); }
+	}
+	if (!matched) {
+		const similarity = MCPToolCatalogNameEditSimilarity(requestedCompact, candidateCompact);
+		if (similarity >= 0.68 && Math.min(requestedCompact.length, candidateCompact.length) >= 5) {
+			matched = 1;
+			namePoints = similarity * 35;
+			matchReasons.push("overall tool-name similarity");
+		}
+	}
+	if (!matched) return null;
+	const coverage = matched / requestedTokens.length;
+	const lengthPenalty = Math.min(12, Math.abs(candidateTokens.length - requestedTokens.length) * 2);
+	const legacyExact = (candidate.legacy_aliases || []).some(alias => alias.toLowerCase() === String(requestedName).toLowerCase());
+	const score = Math.round(namePoints + coverage * 18 - lengthPenalty + (legacyExact ? 100 : 0));
+	return { score, coverage, match_reason: [...new Set(matchReasons)].join("; "), match_type: legacyExact ? "legacy_alias" : "name_similarity" };
+}
+
+function MCPToolCatalogSearchNameAlternatives(exactName, providerHint) {
+	const requested = String(exactName || "").trim();
+	if (!requested) return [];
+	const scored = [];
+	for (const candidate of MCPToolCatalogGetNameCandidateCorpus(providerHint)) {
+		const result = MCPToolCatalogScoreNameAlternative(requested, candidate);
+		if (!result) continue;
+		// Only return actual advertised provider names; disabled tools are shown
+		// as disabled options but are never staged for execution.
+		scored.push({ ...candidate, ...result });
+	}
+	return scored.sort((a, b) => b.score - a.score || a.alias.localeCompare(b.alias)).slice(0, 8);
+}
+
+function MCPToolCatalogSearchCapabilityAlternatives(query, providerHint) {
+	const stop = new Set(["the", "and", "for", "with", "from", "into", "that", "this", "have", "has", "are", "was", "were", "you", "your", "our", "its", "not", "but", "can", "could", "should", "would", "will", "what", "when", "where", "how", "why", "please", "tool", "tools", "mcp", "use", "using", "want", "need", "please"]);
+	const baseTokens = [...new Set(MCPToolCatalogNormalizeNameTokens(query).filter(token => token.length >= 3 && !stop.has(token)))];
+	if (!baseTokens.length) return [];
+	const semanticTerms = {
+		retrieve: ["fetch", "read", "extract"], read: ["retrieve", "fetch", "extract"],
+		page: ["document", "article", "html"], web: ["internet", "url"],
+		download: ["fetch", "retrieve"], content: ["text", "document", "article"],
+		url: ["link", "web", "address"], article: ["document", "paper", "publication"],
+		find: ["search", "locate", "discover"], search: ["find", "locate", "discover"],
+		store: ["save", "persist", "write"], persist: ["store", "save", "write"],
+		save: ["store", "persist", "write"], write: ["save", "persist", "store"],
+		research: ["investigate", "search", "query"], investigate: ["research", "search"],
+		create: ["new", "initialize"], update: ["modify", "edit"],
+		delete: ["remove", "purge"], remove: ["delete", "purge"]
+	};
+	const queryTokens = [...new Set(baseTokens.flatMap(token => [token, ...(semanticTerms[token] || [])]))];
+	const scored = [];
+	for (const candidate of MCPToolCatalogGetNameCandidateCorpus(providerHint)) {
+		const nameText = [...(candidate.name_tokens || []), ...MCPToolCatalogNormalizeNameTokens(candidate.alias)].join(" ");
+		const descriptionTokens = new Set(MCPToolCatalogNormalizeNameTokens(candidate.description));
+		let nameMatches = 0, descriptionMatches = 0;
+		for (const token of queryTokens) {
+			if (nameText.split(/\s+/).includes(token)) nameMatches++;
+			else if ([...(candidate.name_tokens || [])].some(part => part.startsWith(token) || token.startsWith(part))) nameMatches += 0.5;
+			if (descriptionTokens.has(token)) descriptionMatches++;
+		}
+		const coverage = (nameMatches * 2 + descriptionMatches) / (queryTokens.length * 3);
+		const score = Math.round(nameMatches * 12 + descriptionMatches * 3 + coverage * 20);
+		if (score >= 12 && (nameMatches > 0 || descriptionMatches >= 2)) {
+			scored.push({ ...candidate, score, coverage: Math.min(1, coverage), match_type: "capability_similarity", match_reason: nameMatches ? "tool name and description overlap" : "description overlap" });
+		}
+	}
+	return scored.sort((a, b) => b.score - a.score || a.alias.localeCompare(b.alias)).slice(0, 8);
 }
 
 function MCPToolCatalogBuildInventory(providerHint) {
@@ -12084,15 +12254,139 @@ async function MCPToolCatalogListProviderTools(mcp_client) {
 	return { ok: true, tools: [...collected.values()], error: "", pages: pageCount };
 }
 
+function MCPToolCatalogGetToolInputSchema(tool) {
+	return MCPToolCatalogClone((tool && tool._mcp && tool._mcp.input_schema) || (tool && tool.function && tool.function.parameters) || { type: "object", properties: {} });
+}
+
+function MCPToolCatalogValidateSchemaValue(value, schema, path, issues, depth) {
+	if (!schema || typeof schema !== "object" || depth > 8) return;
+	const types = Array.isArray(schema.type) ? schema.type : (schema.type ? [schema.type] : []);
+	const actual = value === null ? "null" : (Array.isArray(value) ? "array" : (Number.isInteger(value) ? "integer" : typeof value));
+	const typeMatches = type => type === "number" ? (typeof value === "number" && Number.isFinite(value))
+		: type === "integer" ? (typeof value === "number" && Number.isInteger(value))
+		: type === "object" ? (value !== null && typeof value === "object" && !Array.isArray(value))
+		: type === "array" ? Array.isArray(value)
+		: type === "null" ? value === null
+		: type === "string" ? typeof value === "string"
+		: type === "boolean" ? typeof value === "boolean" : true;
+	if (types.length && !types.some(typeMatches)) {
+		issues.push({ path, code: "type", expected: types, actual, message: path + " must be " + types.join(" or ") + "; received " + actual + "." });
+		return;
+	}
+	if (Array.isArray(schema.enum) && !schema.enum.some(item => JSON.stringify(item) === JSON.stringify(value))) {
+		issues.push({ path, code: "enum", allowed: schema.enum, message: path + " must be one of the advertised enum values." });
+	}
+	if (Object.prototype.hasOwnProperty.call(schema, "const") && JSON.stringify(schema.const) !== JSON.stringify(value)) {
+		issues.push({ path, code: "const", expected: schema.const, message: path + " must equal the advertised constant." });
+	}
+	if (typeof value === "string") {
+		if (Number.isFinite(schema.minLength) && value.length < schema.minLength) issues.push({ path, code: "minLength", expected: schema.minLength, message: path + " is shorter than the minimum length " + schema.minLength + "." });
+		if (Number.isFinite(schema.maxLength) && value.length > schema.maxLength) issues.push({ path, code: "maxLength", expected: schema.maxLength, message: path + " exceeds the maximum length " + schema.maxLength + "." });
+		if (schema.pattern) {
+			try { if (!(new RegExp(schema.pattern)).test(value)) issues.push({ path, code: "pattern", expected: schema.pattern, message: path + " does not match the advertised pattern." }); }
+			catch (_) { /* An invalid provider regex is not grounds to block a call. */ }
+		}
+	}
+	if (typeof value === "number" && Number.isFinite(value)) {
+		if (Number.isFinite(schema.minimum) && value < schema.minimum) issues.push({ path, code: "minimum", expected: schema.minimum, message: path + " is below the minimum " + schema.minimum + "." });
+		if (Number.isFinite(schema.maximum) && value > schema.maximum) issues.push({ path, code: "maximum", expected: schema.maximum, message: path + " exceeds the maximum " + schema.maximum + "." });
+	}
+	if (Array.isArray(value)) {
+		if (Number.isFinite(schema.minItems) && value.length < schema.minItems) issues.push({ path, code: "minItems", expected: schema.minItems, message: path + " requires at least " + schema.minItems + " items." });
+		if (Number.isFinite(schema.maxItems) && value.length > schema.maxItems) issues.push({ path, code: "maxItems", expected: schema.maxItems, message: path + " allows at most " + schema.maxItems + " items." });
+		if (schema.items && typeof schema.items === "object") value.forEach((item, index) => MCPToolCatalogValidateSchemaValue(item, schema.items, path + "[" + index + "]", issues, depth + 1));
+	}
+	if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+		const properties = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+		for (const required of (Array.isArray(schema.required) ? schema.required : [])) {
+			if (!Object.prototype.hasOwnProperty.call(value, required)) issues.push({ path: path + "." + required, code: "required", message: "Required argument " + path + "." + required + " is missing." });
+		}
+		for (const [key, child] of Object.entries(value)) {
+			if (Object.prototype.hasOwnProperty.call(properties, key)) MCPToolCatalogValidateSchemaValue(child, properties[key], path + "." + key, issues, depth + 1);
+			else if (schema.additionalProperties === false) issues.push({ path: path + "." + key, code: "additionalProperties", message: "Argument " + path + "." + key + " is not accepted by the advertised schema." });
+		}
+	}
+}
+
+function MCPToolCatalogValidateToolArguments(tool, args) {
+	const schema = MCPToolCatalogGetToolInputSchema(tool);
+	const issues = [];
+	MCPToolCatalogValidateSchemaValue(args, schema, "arguments", issues, 0);
+	return { valid: issues.length === 0, issues, schema };
+}
+
+function MCPToolCatalogArgumentErrorResponse(toolName, validation) {
+	return {
+		ok: false,
+		status: "invalid_tool_arguments",
+		error_class: "argument_schema_mismatch",
+		tool_name: toolName,
+		executed: false,
+		issues: validation.issues,
+		argument_schema: validation.schema,
+		instruction: "The tool was not executed. Correct the arguments using the actual provider schema below. Keep the exact advertised tool name; do not substitute another tool unless its schema is separately resolved."
+	};
+}
+
+function MCPToolCatalogClassifyProviderError(message) {
+	const text = String(message || "");
+	if (MCPToolCatalogIsUnknownToolError(text)) return "unknown_tool";
+	if (/invalid params|invalid arguments|argument validation|schema validation|missing required (?:field|argument)|unknown argument/i.test(text)) return "provider_argument_validation";
+	if (/ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|network error|fetch failed|socket hang up|connection (?:refused|reset|timed out)|gateway timeout|service unavailable|\bHTTP\s*(?:502|503|504)\b/i.test(text)) return "provider_unavailable";
+	return "provider_execution_error";
+}
+
 function MCPToolCatalogIsUnknownToolError(message) {
 	const text = String(message || "");
 	return /\b(?:unknown\s+tool|no\s+such\s+tool|method\s+not\s+found|tool(?:\s+name)?[^\n.]{0,100}\bnot\s+found|tool[^\n.]{0,100}\bdoes\s+not\s+exist)\b/i.test(text);
 }
 
+function MCPToolCatalogNameAlternativeResponse(requestedName, matches, refreshed, providerResults, cachePersisted) {
+	const enabled = (Array.isArray(matches) ? matches : []).filter(match => !match.disabled);
+	const exposed = MCPToolCatalogStageResolvedMatches(enabled);
+	const exposedSet = new Set(exposed);
+	const visibleMatches = enabled.length ? matches.filter(match => exposedSet.has(match.alias)) : (Array.isArray(matches) ? matches : []).slice(0, 8);
+	const candidates = visibleMatches.map(match => ({
+		requested_name: requestedName,
+		original_name: match.original_name,
+		callable_name: match.alias,
+		provider_id: match.provider_id,
+		server_identity: match.server_identity,
+		description: String(match.description || "").slice(0, 500),
+		disabled: !!match.disabled,
+		match_type: match.match_type || "name_similarity",
+		match_score: Number(match.score || 0),
+		match_coverage: Number(match.coverage || 0),
+		match_reason: String(match.match_reason || ""),
+		argument_schema: match.argument_schema || { type: "object", properties: {} }
+	}));
+	const capabilityMode = Array.isArray(matches) && matches.some(match => match && match.match_type === "capability_similarity");
+	return {
+		ok: exposed.length > 0,
+		status: enabled.length ? (capabilityMode ? "capability_candidates" : "name_mismatch_candidates") : "name_mismatch_candidates_disabled",
+		refreshed: !!refreshed,
+		cache_persisted: cachePersisted !== false,
+		requested_tool_name: requestedName,
+		matches: candidates,
+		exposed_tool_names: exposed,
+		schema_staged: exposed.length > 0,
+		provider_results: Array.isArray(providerResults) ? providerResults : [],
+		instruction: enabled.length
+			? (capabilityMode
+				? "No exact name was required. These are ranked provider-advertised tools whose names and descriptions may satisfy the requested capability: " + exposed.map(name => "`" + name + "`").join(", ") + ". Inspect each actual schema and select the best match. Adapt arguments exactly; do not execute an alternative merely because it was suggested."
+				: "The requested tool name is not advertised verbatim. The actual provider tool schema(s) " + exposed.map(name => "`" + name + "`").join(", ") + " have been staged for the immediately following generation. Inspect the exposed schema and adapt the arguments to its exact required fields. Do not reuse the requested tool's arguments blindly or invent aliases.")
+			: "Similar provider tools exist but are disabled in user settings. Do not invoke them; ask the user to enable the appropriate tool."
+	};
+}
+
 async function MCPToolCatalogResolveNeededTool(args) {
 	args = args && typeof args === "object" ? args : {};
 	const query = String(args.query || args.capability || args.tool_name || "").trim();
-	const exactName = String(args.tool_name || "").trim();
+	const suppliedToolName = String(args.tool_name || "").trim();
+	// Models often place a bare function identifier in the required `query`
+	// field instead of populating optional `tool_name`. Treat identifier-shaped
+	// queries as exact names too, so the name-mismatch recovery path still runs.
+	const exactName = suppliedToolName || (/^[A-Za-z0-9_-]{2,64}$/.test(query) ? query : "");
 	const providerHint = String(args.provider_hint || args.provider || "").trim();
 	const forceRefresh = args.force_refresh === true;
 	const inventoryRequest = args.action === "list" || args.list_all === true || MCPToolCatalogIsInventoryRequest(query);
@@ -12120,6 +12414,20 @@ async function MCPToolCatalogResolveNeededTool(args) {
 			error: "Matching cached tools are present but disabled by the user's settings. Do not rediscover or invoke them; ask the user to enable the appropriate tool if required." };
 	}
 
+	// Before declaring the requested name absent, check whether the provider
+	// advertises a near-equivalent name. This is especially important for MCP
+	// servers where `fetch`, `web_fetch`, and `fetch_content` are distinct APIs.
+	if (!forceRefresh && exactName && MCPToolCatalogAllProvidersDiscovered(providerHint)) {
+		const alternatives = MCPToolCatalogSearchNameAlternatives(exactName, providerHint);
+		if (alternatives.length) return MCPToolCatalogNameAlternativeResponse(exactName, alternatives, false, [], true);
+	}
+	// For natural-language capability requests, use the already-discovered
+	// inventory as a fallback when ordinary substring search has no hits.
+	// Candidate discovery never executes a tool and stages only real schemas.
+	if (!forceRefresh && !exactName && MCPToolCatalogAllProvidersDiscovered(providerHint)) {
+		const capabilityCandidates = MCPToolCatalogSearchCapabilityAlternatives(query, providerHint);
+		if (capabilityCandidates.length) return MCPToolCatalogNameAlternativeResponse(query, capabilityCandidates, false, [], true);
+	}
 	if (!forceRefresh && !MCPToolCatalogAutoDiscoverEnabled()) {
 		return { ok: false, status: "cache_miss_discovery_disabled", refreshed: false, matches: [],
 			error: "No matching tool exists in the local cache, and automatic discovery of missing tools is disabled in settings. Ask the user to enable it or explicitly refresh the relevant provider." };
@@ -12137,17 +12445,21 @@ async function MCPToolCatalogResolveNeededTool(args) {
 		catalog = mcp_tool_catalog_data || { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, providers: {}, missing_lookups: {}, failed_lookups: {} };
 		mcp_tool_catalog_data = catalog;
 	}
+	const negativeCacheEnabled = localsettings.mcp_tool_catalog_negative_cache_enabled !== false;
+	const negativeCacheSeconds = MCPToolCatalogSettingNumber("mcp_tool_catalog_negative_cache_seconds", 600, 1, 86400);
+	const failureCooldownSeconds = MCPToolCatalogSettingNumber("mcp_tool_catalog_failure_cooldown_seconds", 60, 0, 3600);
 	const prior = catalog.missing_lookups && catalog.missing_lookups[lookupKey];
-	if (!forceRefresh && prior && prior.catalog_signature === signature && Date.now() - Number(prior.attempted_at || 0) < 600000) {
-		return { ok: false, status: "not_found_cached", refreshed: false, matches: [], retry_after_ms: Math.max(0, 600000 - (Date.now() - Number(prior.attempted_at || 0))),
-			error: "No matching tool exists in the successfully refreshed provider catalogs. The negative lookup expires after 10 minutes; use force_refresh=true to check immediately for newly added tools." };
+	if (!forceRefresh && negativeCacheEnabled && prior && prior.catalog_signature === signature && Date.now() - Number(prior.attempted_at || 0) < negativeCacheSeconds * 1000) {
+		return { ok: false, status: "not_found_cached", refreshed: false, matches: [], retry_after_ms: Math.max(0, negativeCacheSeconds * 1000 - (Date.now() - Number(prior.attempted_at || 0))),
+			provider_results: prior.provider_results || [], available_tool_name_sample: prior.available_tool_name_sample || [],
+			error: "No exact or close-name match was found in the successfully refreshed provider catalogs. Review provider_results and available_tool_name_sample: the requested MCP function may not be configured/exposed under this name. Disable negative caching or use force_refresh=true to scan again." };
 	}
 	catalog.failed_lookups = catalog.failed_lookups || {};
 	const priorFailure = catalog.failed_lookups[lookupKey];
-	if (!forceRefresh && priorFailure && priorFailure.catalog_signature === signature && Date.now() - Number(priorFailure.attempted_at || 0) < 60000) {
+	if (!forceRefresh && failureCooldownSeconds > 0 && priorFailure && priorFailure.catalog_signature === signature && Date.now() - Number(priorFailure.attempted_at || 0) < failureCooldownSeconds * 1000) {
 		return { ok: false, status: "discovery_recently_failed", refreshed: false, matches: [],
-			provider_results: priorFailure.provider_results || [], retry_after_ms: Math.max(0, 60000 - (Date.now() - Number(priorFailure.attempted_at || 0))),
-			error: "Automatic discovery was recently attempted, but one or more providers were unavailable. The requested tool has not been proven absent. Retry after the cooldown or request a forced refresh." };
+			provider_results: priorFailure.provider_results || [], retry_after_ms: Math.max(0, failureCooldownSeconds * 1000 - (Date.now() - Number(priorFailure.attempted_at || 0))),
+			error: "Automatic discovery was recently attempted, but one or more providers were unavailable. The requested tool has not been proven absent. Retry after " + failureCooldownSeconds + " seconds or request a forced refresh." };
 	}
 	const providers = MCPToolCatalogConfiguredProviderEntries(providerHint);
 	if (!providers.length) return { ok: false, status: providerHint ? "provider_hint_not_found" : "no_providers", refreshed: false, matches: [], error: providerHint ? "No configured MCP provider matches the supplied provider_hint. No discovery was performed." : "No configured MCP providers are available for discovery." };
@@ -12177,25 +12489,42 @@ async function MCPToolCatalogResolveNeededTool(args) {
 	localsettings.cached_mcp_tools = MCPToolCatalogClone(next);
 	pending_disabled_mcp_tools = newDisabled;
 	localsettings.disabled_mcp_tools = newDisabled.slice();
+	matches = MCPToolCatalogSearch(query, providerHint, exactName);
+	const nameAlternatives = (!matches.length && exactName) ? MCPToolCatalogSearchNameAlternatives(exactName, providerHint) : [];
+	const capabilityAlternatives = (!matches.length && !exactName) ? MCPToolCatalogSearchCapabilityAlternatives(query, providerHint) : [];
 	catalog.missing_lookups = catalog.missing_lookups || {};
 	catalog.failed_lookups = catalog.failed_lookups || {};
 	if (forceRefresh) { catalog.missing_lookups = {}; catalog.failed_lookups = {}; }
-	if (providerResults.length && providerResults.every(item => item.status === "complete")) {
-		catalog.missing_lookups[lookupKey] = { catalog_signature: MCPToolCatalogSignature(next), attempted_at: Date.now() };
-		delete catalog.failed_lookups[lookupKey];
-	} else if (providerResults.some(item => item.status === "failed")) {
-		// Failure is not proof of absence. Retain diagnostics briefly to prevent
-		// repeatedly hammering unavailable providers on consecutive model turns.
+	if (nameAlternatives.length || capabilityAlternatives.length) {
+		// A real candidate proves a matching capability may already exist. Never
+		// negative-cache a candidate list as a not-found result.
 		delete catalog.missing_lookups[lookupKey];
-		catalog.failed_lookups[lookupKey] = { catalog_signature: MCPToolCatalogSignature(next), attempted_at: Date.now(), provider_results: providerResults };
+		delete catalog.failed_lookups[lookupKey];
+	} else if (matches.length) {
+		delete catalog.missing_lookups[lookupKey];
+		delete catalog.failed_lookups[lookupKey];
+	} else if (providerResults.length && providerResults.every(item => item.status === "complete")) {
+		delete catalog.failed_lookups[lookupKey];
+		if (negativeCacheEnabled) {
+			const availableNames = Object.entries(next).filter(([url]) => MCPToolCatalogIsProviderCurrentlyConfigured(url))
+				.flatMap(([, entry]) => (entry && Array.isArray(entry.tools) ? entry.tools : []).map(tool => MCPToolCatalogToolOriginalName(tool)))
+				.filter(Boolean).slice(0, 80);
+			catalog.missing_lookups[lookupKey] = { catalog_signature: MCPToolCatalogSignature(next), attempted_at: Date.now(), provider_results: providerResults, available_tool_name_sample: availableNames };
+		} else delete catalog.missing_lookups[lookupKey];
+	} else if (providerResults.some(item => item.status === "failed")) {
+		// Failure is not proof of absence. A zero cooldown disables this throttle.
+		delete catalog.missing_lookups[lookupKey];
+		if (failureCooldownSeconds > 0) catalog.failed_lookups[lookupKey] = { catalog_signature: MCPToolCatalogSignature(next), attempted_at: Date.now(), provider_results: providerResults };
+		else delete catalog.failed_lookups[lookupKey];
 	}
 	mcp_tool_catalog_data = catalog;
 	let cachePersisted = true;
 	try { await MCPToolCatalogSaveCatalog(next); }
 	catch (error) { cachePersisted = false; mcp_tool_catalog_last_error = error && error.message ? error.message : String(error); }
 	if (typeof Render_MCP_Tools === "function") Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools);
-	matches = MCPToolCatalogSearch(query, providerHint, exactName);
 	const enabledMatches = matches.filter(match => !match.disabled);
+	if (nameAlternatives.length) return MCPToolCatalogNameAlternativeResponse(exactName, nameAlternatives, true, providerResults, cachePersisted);
+	if (capabilityAlternatives.length) return MCPToolCatalogNameAlternativeResponse(query, capabilityAlternatives, true, providerResults, cachePersisted);
 	const exposedToolNames = MCPToolCatalogStageResolvedMatches(enabledMatches);
 	if (inventoryRequest) {
 		const inventory = MCPToolCatalogBuildInventory(providerHint);
@@ -12213,6 +12542,8 @@ async function MCPToolCatalogResolveNeededTool(args) {
 		refreshed: true,
 		cache_persisted: cachePersisted,
 		provider_results: providerResults,
+		catalog_diagnostics: providerResults.map(item => ({ provider_id: item.provider_id, server_identity: item.server_identity, status: item.status, tool_count: item.tool_count, mcp_tools_list_attempted: item.mcp_tools_list_attempted, error: item.error || "" })),
+		available_tool_name_sample: enabledMatches.length || matches.length ? [] : Object.entries(localsettings.cached_mcp_tools || {}).filter(([url]) => MCPToolCatalogIsProviderCurrentlyConfigured(url)).flatMap(([, entry]) => (entry && Array.isArray(entry.tools) ? entry.tools : []).map(tool => MCPToolCatalogToolOriginalName(tool))).filter(Boolean).slice(0, 80),
 		matches: enabledMatches.length > 0 ? enabledMatches : matches,
 		schema_staged: exposedToolNames.length > 0,
 		exposed_tool_names: exposedToolNames,
@@ -12233,11 +12564,11 @@ function MCPToolCatalogResolverToolDefinition() {
 		type: "function",
 		function: {
 			name: MCP_CATALOG_RESOLVER_NAME,
-			description: "Local KoboldAI Lite MCP catalog resolver. Use action=list for an inventory. Missing-capability resolution is cache-first. If a required schema is cached but omitted from this generation, the resolver stages its exact schema for the immediately following generation. If it is absent from cache and provider_hint is omitted, Lite performs bounded, read-only tools/list discovery across configured providers (four concurrent providers at a time); the model does not need to infer internal provider IDs. Supply provider_hint only when deliberately restricting discovery. force_refresh=true refreshes the selected provider or all providers when no hint is supplied. The resolver never executes provider tools.",
+			description: "Local KoboldAI Lite MCP catalog resolver. Use action=list for an inventory. For an unavailable tool name, it checks exact names and historical aliases, then ranks real provider-advertised alternatives using normalized name tokens, typo similarity, descriptions, and capability terms. For a capability request it can suggest relevant tools even when no exact name is supplied. Returned candidates include the real provider schema and are staged for the next generation; the model must adapt arguments to that schema. The resolver never invents aliases and never executes provider tools. If a known tool call has invalid arguments, Lite validates them against the cached JSON schema before execution and returns precise corrections. Missing schemas trigger bounded, read-only tools/list discovery across configured providers; the model does not need to infer internal provider IDs. Supply provider_hint only when deliberately restricting discovery. force_refresh=true bypasses lookup caches.",
 			parameters: {
 				type: "object",
 				properties: {
-					action: { type: "string", enum: ["resolve", "list"], description: "Use list when the user asks to list/show/enumerate all cached available MCP tools. Use resolve for a specific missing capability." },
+					action: { type: "string", enum: ["resolve", "list"], description: "Use list when the user asks for the available tool inventory. Use resolve for an unknown tool name, stale alias, or capability that needs a matching callable tool." },
 				query: { type: "string", description: "What capability or operation is needed, e.g. persist research findings in the project context store; for inventory listing, use action=list." },
 					tool_name: { type: "string", description: "Optional exact MCP tool name if known." },
 					provider_hint: { type: "string", description: "Optional provider scope when intentionally limiting discovery; use a provider_id or server_identity returned by the resolver. Omit to let Lite search all configured providers automatically." },
@@ -12271,6 +12602,9 @@ function MCPToolCatalogStatus() {
 		max_schema_chars: MCPToolCatalogSettingNumber("mcp_tool_catalog_max_schema_chars", MCP_CATALOG_MAX_SCHEMA_CHARS_DEFAULT, 4000, 200000),
 		task_text_chars: MCPToolCatalogSettingNumber("mcp_tool_catalog_task_text_chars", MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT, 1000, 50000),
 		max_discovery_pages: MCPToolCatalogSettingNumber("mcp_tool_catalog_max_discovery_pages", 100, 1, 500),
+		negative_cache_enabled: localsettings.mcp_tool_catalog_negative_cache_enabled !== false,
+		negative_cache_seconds: MCPToolCatalogSettingNumber("mcp_tool_catalog_negative_cache_seconds", 600, 1, 86400),
+		failure_cooldown_seconds: MCPToolCatalogSettingNumber("mcp_tool_catalog_failure_cooldown_seconds", 60, 0, 3600),
 		provider_count: output.length,
 		tool_count: output.reduce((sum, item) => sum + item.tool_count, 0),
 		providers: output,
@@ -12663,6 +12997,14 @@ function MCPToolCatalogStatus() {
 
 		// Preserve the existing explicit/automatic approval policy.
 		let call_allowed = MCPToolIsAllowed(callname);
+		if (call_allowed && route && route.tool) {
+			const argumentValidation = MCPToolCatalogValidateToolArguments(route.tool, callargs);
+			if (!argumentValidation.valid) {
+				callresp.content = JSON.stringify(MCPToolCatalogArgumentErrorResponse(callname, argumentValidation));
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
+				return;
+			}
+		}
 		if(call_allowed)
 		{
 			pending_response_id = "toolcall-v1-dummy-id-"+(Math.floor(1000 + Math.random() * 9000)).toString();
@@ -12724,8 +13066,16 @@ function MCPToolCatalogStatus() {
 					}
 				} else if (MCPToolCatalogIsUnknownToolError(message)) {
 					callresp.content = JSON.stringify({ error: "The provider rejected the cached tool name. Automatic schema refresh is disabled in MCP catalog settings. The operation was not replayed.", catalog_refreshed: false, executed: false });
+				} else if (MCPToolCatalogClassifyProviderError(message) === "provider_argument_validation") {
+					callresp.content = JSON.stringify({
+						ok: false, status: "provider_argument_rejected", error_class: "provider_argument_validation",
+						error: "The provider rejected the arguments. The operation was not replayed; compare the supplied arguments with the actual provider schema.",
+						details: message, tool_name: callname, argument_schema: MCPToolCatalogGetToolInputSchema(route.tool), executed: false
+					});
+				} else if (MCPToolCatalogClassifyProviderError(message) === "provider_unavailable") {
+					callresp.content = JSON.stringify({ error: "The MCP provider is unavailable or the connection failed. The operation was not replayed automatically.", error_class: "provider_unavailable", details: message, tool_name: callname, retryable: true, executed: false });
 				} else {
-					callresp.content = JSON.stringify({ error: "Tool call failed", details: message, executed: false });
+					callresp.content = JSON.stringify({ error: "Tool call failed", error_class: "provider_execution_error", details: message, executed: false });
 				}
 				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			});
@@ -21091,6 +21441,9 @@ function MCPToolCatalogStatus() {
 		document.getElementById("mcp_tool_catalog_max_schema_chars").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_schema_chars", 40000, 4000, 200000);
 		document.getElementById("mcp_tool_catalog_task_text_chars").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_task_text_chars", 12000, 1000, 50000);
 		document.getElementById("mcp_tool_catalog_max_discovery_pages").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_discovery_pages", 100, 1, 500);
+		document.getElementById("mcp_tool_catalog_negative_cache_enabled").checked = localsettings.mcp_tool_catalog_negative_cache_enabled !== false;
+		document.getElementById("mcp_tool_catalog_negative_cache_seconds").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_negative_cache_seconds", 600, 1, 86400);
+		document.getElementById("mcp_tool_catalog_failure_cooldown_seconds").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_failure_cooldown_seconds", 60, 0, 3600);
 		MCPToolCatalogUpdateSettingsUI();
 		document.getElementById("enable_tool_use").checked = localsettings.enable_tool_use;
 		document.getElementById("tools_auto_exec").checked = localsettings.tools_auto_exec;
@@ -22029,11 +22382,15 @@ function MCPToolCatalogStatus() {
 		const catalogMaxSchemaChars = parseInt(document.getElementById("mcp_tool_catalog_max_schema_chars").value, 10);
 		const catalogTaskTextChars = parseInt(document.getElementById("mcp_tool_catalog_task_text_chars").value, 10);
 		const catalogMaxPages = parseInt(document.getElementById("mcp_tool_catalog_max_discovery_pages").value, 10);
-		if (!Number.isInteger(catalogMaxTools) || catalogMaxTools < 1 || catalogMaxTools > 128 || !Number.isInteger(catalogMaxSchemaChars) || catalogMaxSchemaChars < 4000 || catalogMaxSchemaChars > 200000 || !Number.isInteger(catalogTaskTextChars) || catalogTaskTextChars < 1000 || catalogTaskTextChars > 50000 || !Number.isInteger(catalogMaxPages) || catalogMaxPages < 1 || catalogMaxPages > 500) {
-			msgbox("Invalid MCP catalog settings. Tool count must be 1–128, schema budget 4,000–200,000 characters, matching buffer 1,000–50,000 characters, and discovery pages 1–500.", "Invalid Settings");
+		const catalogNegativeCacheSeconds = parseInt(document.getElementById("mcp_tool_catalog_negative_cache_seconds").value, 10);
+		const catalogFailureCooldownSeconds = parseInt(document.getElementById("mcp_tool_catalog_failure_cooldown_seconds").value, 10);
+		if (!Number.isInteger(catalogMaxTools) || catalogMaxTools < 1 || catalogMaxTools > 128 || !Number.isInteger(catalogMaxSchemaChars) || catalogMaxSchemaChars < 4000 || catalogMaxSchemaChars > 200000 || !Number.isInteger(catalogTaskTextChars) || catalogTaskTextChars < 1000 || catalogTaskTextChars > 50000 || !Number.isInteger(catalogMaxPages) || catalogMaxPages < 1 || catalogMaxPages > 500 || !Number.isInteger(catalogNegativeCacheSeconds) || catalogNegativeCacheSeconds < 1 || catalogNegativeCacheSeconds > 86400 || !Number.isInteger(catalogFailureCooldownSeconds) || catalogFailureCooldownSeconds < 0 || catalogFailureCooldownSeconds > 3600) {
+			msgbox("Invalid MCP catalog settings. Tool count must be 1–128, schema budget 4,000–200,000 characters, matching buffer 1,000–50,000 characters, discovery pages 1–500, negative-cache TTL 1–86,400 seconds, and failure cooldown 0–3,600 seconds.", "Invalid Settings");
 			return;
 		}
 		const catalogWasEnabled = MCPToolCatalogEnabled();
+		const previousNegativeCacheEnabled = localsettings.mcp_tool_catalog_negative_cache_enabled !== false;
+		const previousFailureCooldownSeconds = MCPToolCatalogSettingNumber("mcp_tool_catalog_failure_cooldown_seconds", 60, 0, 3600);
 		localsettings.mcp_tool_catalog_enabled = document.getElementById("mcp_tool_catalog_enabled").checked;
 		localsettings.mcp_tool_catalog_inject_cached_schemas = document.getElementById("mcp_tool_catalog_inject_cached_schemas").checked;
 		localsettings.mcp_tool_catalog_discover_missing = document.getElementById("mcp_tool_catalog_discover_missing").checked;
@@ -22041,6 +22398,16 @@ function MCPToolCatalogStatus() {
 		localsettings.mcp_tool_catalog_max_schema_chars = catalogMaxSchemaChars;
 		localsettings.mcp_tool_catalog_task_text_chars = catalogTaskTextChars;
 		localsettings.mcp_tool_catalog_max_discovery_pages = catalogMaxPages;
+		localsettings.mcp_tool_catalog_negative_cache_enabled = document.getElementById("mcp_tool_catalog_negative_cache_enabled").checked;
+		localsettings.mcp_tool_catalog_negative_cache_seconds = catalogNegativeCacheSeconds;
+		localsettings.mcp_tool_catalog_failure_cooldown_seconds = catalogFailureCooldownSeconds;
+		if ((previousNegativeCacheEnabled && !localsettings.mcp_tool_catalog_negative_cache_enabled) || (previousFailureCooldownSeconds > 0 && catalogFailureCooldownSeconds === 0)) {
+			void MCPToolCatalogClearResolverLookupCaches(
+				previousNegativeCacheEnabled && !localsettings.mcp_tool_catalog_negative_cache_enabled,
+				previousFailureCooldownSeconds > 0 && catalogFailureCooldownSeconds === 0
+			);
+		}
+		MCPToolCatalogRenderSettingsStatus();
 		if (!catalogWasEnabled && localsettings.mcp_tool_catalog_enabled) {
 			mcp_tool_catalog_hydrated = false;
 			mcp_tool_catalog_hydrate_promise = null;
@@ -37724,20 +38091,35 @@ function MCPToolCatalogStatus() {
 						</div>
 						<div class="settinglabel">
 							<div class="justifyleft">Maximum cached provider tool schemas per request <span class="helpicon">?<span class="helptext">Upper bound for provider MCP tool schemas exposed to one generation (1–128). The internal local catalog resolver is additional.</span></span></div>
-							<input title="Maximum Exposed MCP Tools" type="number" id="mcp_tool_catalog_max_exposed_tools" class="form-control push-right" min="1" max="128" step="1" style="max-width:140px">
+							<input title="Maximum Exposed MCP Tools" type="number" id="mcp_tool_catalog_max_exposed_tools" class="form-control push-right mcp-catalog-number" min="1" max="128" step="1">
 						</div>
 						<div class="settinglabel">
 							<div class="justifyleft">Combined provider schema budget (characters) <span class="helpicon">?<span class="helptext">Maximum serialized character count for provider schemas included in one generation request (4,000–200,000). The internal local resolver is not counted.</span></span></div>
-							<input title="MCP Tool Schema Character Budget" type="number" id="mcp_tool_catalog_max_schema_chars" class="form-control push-right" min="4000" max="200000" step="1000" style="max-width:150px">
+							<input title="MCP Tool Schema Character Budget" type="number" id="mcp_tool_catalog_max_schema_chars" class="form-control push-right mcp-catalog-number" min="4000" max="200000" step="1000">
 						</div>
 						<div class="settinglabel">
 							<div class="justifyleft">Task text matching buffer (characters) <span class="helpicon">?<span class="helptext">Recent prompt text considered when ranking cached tool schemas for relevance (1,000–50,000).</span></span></div>
-							<input title="MCP Tool Matching Text Buffer" type="number" id="mcp_tool_catalog_task_text_chars" class="form-control push-right" min="1000" max="50000" step="500" style="max-width:140px">
+							<input title="MCP Tool Matching Text Buffer" type="number" id="mcp_tool_catalog_task_text_chars" class="form-control push-right mcp-catalog-number" min="1000" max="50000" step="500">
 						</div>
 						<div class="settinglabel">
 							<div class="justifyleft">Maximum tools/list pages per provider <span class="helpicon">?<span class="helptext">Safety limit for paginated MCP discovery per provider during explicit refresh or automatic cache-miss discovery (1–500).</span></span></div>
-							<input title="Maximum MCP Discovery Pages" type="number" id="mcp_tool_catalog_max_discovery_pages" class="form-control push-right" min="1" max="500" step="1" style="max-width:140px">
+							<input title="Maximum MCP Discovery Pages" type="number" id="mcp_tool_catalog_max_discovery_pages" class="form-control push-right mcp-catalog-number" min="1" max="500" step="1">
 						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Cache successful no-match lookups <span class="helpicon">?<span class="helptext">When enabled, a complete provider scan that finds no matching tool is cached for the configured duration. Disable this to rescan on every missing-tool request. Forced refresh always bypasses the cache.</span></span></div>
+							<input title="Enable Negative MCP Tool Lookup Cache" type="checkbox" id="mcp_tool_catalog_negative_cache_enabled" class="push-right" onchange="MCPToolCatalogUpdateSettingsUI()">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Successful no-match cache expiration (seconds) <span class="helpicon">?<span class="helptext">How long a successful full scan with no matching tool remains cached (1–86,400 seconds). This setting is ignored when negative caching is disabled.</span></span></div>
+							<input title="Negative MCP Tool Lookup Cache TTL" type="number" id="mcp_tool_catalog_negative_cache_seconds" class="form-control push-right mcp-catalog-number" min="1" max="86400" step="30">
+						</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Failed discovery retry delay (seconds) <span class="helpicon">?<span class="helptext">After a provider discovery failure, suppress another automatic attempt for this many seconds (0–3,600). Set to 0 to disable failure rate limiting. Forced refresh always bypasses this delay.</span></span></div>
+							<input title="MCP Discovery Failure Cooldown" type="number" id="mcp_tool_catalog_failure_cooldown_seconds" class="form-control push-right mcp-catalog-number" min="0" max="3600" step="5">
+						</div>
+						<style>
+							.mcp-catalog-number { width: 12em !important; min-width: 12em; max-width: 12em; flex: 0 0 12em; text-align: right; box-sizing: border-box; }
+						</style>
 						<div class="settinglabel"><div class="justifyleft" id="mcp_tool_catalog_status" style="font-size:11px;opacity:0.8;">Persistent catalog status unavailable.</div></div>
 						<div id="tools_list_container" class="tools_list_container">
 						</div>
