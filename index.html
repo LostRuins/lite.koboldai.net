@@ -8248,6 +8248,59 @@ async function context_management_sleep(milliseconds) {
 	return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(milliseconds) || 0)));
 }
 
+var context_management_progress_hide_timer = null;
+function context_management_render_progress(progress, state, operationId) {
+	const p = progress && typeof progress === "object" ? progress : {};
+	let panel = document.getElementById("context_management_live_progress");
+	if (!panel) {
+		panel = document.createElement("div");
+		panel.id = "context_management_live_progress";
+		panel.setAttribute("role", "status");
+		panel.setAttribute("aria-live", "polite");
+		panel.style.position = "fixed";
+		panel.style.right = "16px";
+		panel.style.bottom = "16px";
+		panel.style.zIndex = "12000";
+		panel.style.maxWidth = "min(460px, calc(100vw - 32px))";
+		panel.style.padding = "10px 14px";
+		panel.style.borderRadius = "8px";
+		panel.style.border = "1px solid rgba(130,160,190,.55)";
+		panel.style.background = "rgba(24,34,46,.96)";
+		panel.style.color = "#f4f7fb";
+		panel.style.boxShadow = "0 3px 14px rgba(0,0,0,.28)";
+		panel.style.fontSize = "12px";
+		panel.style.lineHeight = "1.45";
+		panel.style.pointerEvents = "none";
+		document.body.appendChild(panel);
+	}
+	if (context_management_progress_hide_timer) {
+		clearTimeout(context_management_progress_hide_timer);
+		context_management_progress_hide_timer = null;
+	}
+	const current = Number.isFinite(Number(p.iteration_current)) ? Number(p.iteration_current) : 0;
+	const total = Number.isFinite(Number(p.iteration_total)) ? Number(p.iteration_total) : 0;
+	const phase = String(p.iteration_phase || p.phase || "Compaction").replaceAll("_", " ").toUpperCase();
+	const label = String(p.iteration_label || p.map_current || "").trim();
+	const mapText = Number.isFinite(Number(p.map_total)) && Number(p.map_total) > 0
+		? "MAP " + Number(p.map_completed || 0) + "/" + Number(p.map_total) : "";
+	const reduceText = Number.isFinite(Number(p.reduce_total)) && Number(p.reduce_total) > 0
+		? "REDUCE L" + Number(p.reduce_level || 0) + " " + Number(p.reduce_completed || 0) + "/" + Number(p.reduce_total) : "";
+	const details = [mapText, reduceText].filter(Boolean).join(" · ");
+	const statusText = String(state || "running").toUpperCase();
+	panel.textContent = "Compaction " + statusText + " · " + phase + " · Iteration " + current + "/" + total + " planned" +
+		(details ? " · " + details : "") + (label ? "\n" + label : "") +
+		(p.completed_model_calls != null ? " · Model calls " + Number(p.completed_model_calls) + (p.active_model_call != null ? " (" + Number(p.active_model_call) + " active)" : "") : "") +
+		(operationId ? " · " + String(operationId).slice(-8) : "");
+	panel.style.whiteSpace = "pre-wrap";
+	if (["succeeded", "complete", "completed"].includes(String(state || "").toLowerCase())) {
+		context_management_progress_hide_timer = setTimeout(() => {
+			const existing = document.getElementById("context_management_live_progress");
+			if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+			context_management_progress_hide_timer = null;
+		}, 10000);
+	}
+}
+
 async function context_management_wait_for_compaction_job(operationId, sessionId, ticket, recoverySnapshot = null) {
 	const id = String(operationId || "").trim();
 	if (!/^acm_[a-f0-9]{32}$/i.test(id)) throw new Error("Backend returned an invalid compaction operation_id");
@@ -8285,6 +8338,7 @@ async function context_management_wait_for_compaction_job(operationId, sessionId
 			if (result.checkpoint_sha256 && String(result.checkpoint_sha256).toLowerCase() !== digest.toLowerCase()) {
 				throw new Error("Compaction job result digest does not match its operation record");
 			}
+			context_management_render_progress(operation.progress || {}, "succeeded", id);
 			return { operation: operation, result: result, checkpoint_sha256: digest };
 		}
 		if (["failed", "interrupted"].includes(state) && recoverySnapshot && recoveryAttempts < 1) {
@@ -8317,6 +8371,7 @@ async function context_management_wait_for_compaction_job(operationId, sessionId
 			}
 			if (p.failure_detail) progressParts.push("failure: " + String(p.failure_detail));
 			const progressDetail = progressParts.length ? "\nLast durable progress: " + progressParts.join("; ") : "";
+			context_management_render_progress(p, state, id);
 			throw new Error("Backend compaction job " + state + ": " + detail + progressDetail);
 		}
 		if (!["queued", "running", "cancel_requested"].includes(state)) {
@@ -8327,10 +8382,14 @@ async function context_management_wait_for_compaction_job(operationId, sessionId
 			status: state, phase: progress.phase || "", calls: progress.completed_model_calls,
 			active: progress.active_model_call, map_completed: progress.map_completed,
 			map_total: progress.map_total, map_reused: progress.map_reused,
-			reduce_level: progress.reduce_level, reused_artifacts: progress.reused_artifacts
+			reduce_level: progress.reduce_level, reused_artifacts: progress.reused_artifacts,
+			iteration_current: progress.iteration_current, iteration_total: progress.iteration_total,
+			iteration_phase: progress.iteration_phase, iteration_label: progress.iteration_label,
+			reduce_completed: progress.reduce_completed, reduce_total: progress.reduce_total
 		});
 		if (progressKey !== lastProgress) {
 			console.info("[ACM] Backend compaction job progress:", { operation_id: id, status: state, progress: progress });
+			context_management_render_progress(progress, state, id);
 			lastProgress = progressKey;
 		}
 		const pollDelay = Math.max(250, Math.min(30000, Number(operation.poll_after_ms) || 1000));
@@ -8879,10 +8938,21 @@ async function context_management_startup_recovery() {
 						let detail = "";
 						try { detail = JSON.parse(body).error || JSON.parse(body).state || ""; } catch(e) {}
 						let message = `KoboldCpp recovery request failed (${response.status} ${response.statusText}): ${body}`;
-						if(response.status === 404)
-							message = "KoboldCpp has no recovery record for this genkey. Confirm that keep_text_gen_on_disconnect was enabled and parallelrequests is 1; the backend creates recovery records only for eligible streaming requests.";
+						let permanent = [400, 401, 403, 405].includes(response.status);
+						if(response.status === 404) {
+							const registrationGraceMs = 45000;
+							const elapsed = Date.now() - started;
+							if(elapsed < registrationGraceMs) {
+								message = "KoboldCpp has not exposed a recovery record yet. The original request may still be queued before model generation; checking again during the registration grace period.";
+								permanent = false;
+							} else {
+								message = "KoboldCpp still has no recovery record for this genkey after the registration grace period. Recovery requires the /api/extra/generate/stream endpoint, keep_text_gen_on_disconnect=1, and parallelrequests=1. A 404 here means the request was not registered or its record was lost before generation started.";
+								permanent = true;
+							}
+						}
 						let error = new Error(message);
-						error.permanent = [400, 401, 403, 404, 405].includes(response.status);
+						error.httpStatus = response.status;
+						error.permanent = permanent;
 						throw error;
 					}
 					return await response.json();
@@ -8925,8 +8995,11 @@ async function context_management_startup_recovery() {
 					}
 					if(record.state === "failed")
 						throw new Error("KoboldCpp could not retain the completed generation: " + (record.error || "unspecified recovery-store error"));
-					if(record.state !== "running")
+					if(record.state !== "queued" && record.state !== "running")
 						throw new Error("KoboldCpp generate/recover returned an unexpected state: " + String(record.state));
+					// A queued record is created before the request waits on modelbusy.
+					// Do not mistake that legitimate wait for a missing recovery record.
+					delay = record.state === "queued" ? 1500 : 1000;
 					// partial_text is intentionally not rendered or parsed here. It is the
 					// raw in-flight generation buffer, not the finalized API response; it
 					// may contain unparsed tool-call syntax or reasoning markers.
@@ -37573,19 +37646,19 @@ function MCPToolCatalogStatus() {
 						</div>
 						<div class="settinglabel">
 							<div class="justifyleft">Maximum cached provider tool schemas per request <span class="helpicon">?<span class="helptext">Upper bound for provider MCP tool schemas exposed to one generation (1–128). The internal local catalog resolver is additional.</span></span></div>
-							<input title="Maximum Exposed MCP Tools" type="number" id="mcp_tool_catalog_max_exposed_tools" class="form-control push-right" min="1" max="128" step="1" style="max-width:90px">
+							<input title="Maximum Exposed MCP Tools" type="number" id="mcp_tool_catalog_max_exposed_tools" class="form-control push-right" min="1" max="128" step="1" style="max-width:140px">
 						</div>
 						<div class="settinglabel">
 							<div class="justifyleft">Combined provider schema budget (characters) <span class="helpicon">?<span class="helptext">Maximum serialized character count for provider schemas included in one generation request (4,000–200,000). The internal local resolver is not counted.</span></span></div>
-							<input title="MCP Tool Schema Character Budget" type="number" id="mcp_tool_catalog_max_schema_chars" class="form-control push-right" min="4000" max="200000" step="1000" style="max-width:110px">
+							<input title="MCP Tool Schema Character Budget" type="number" id="mcp_tool_catalog_max_schema_chars" class="form-control push-right" min="4000" max="200000" step="1000" style="max-width:150px">
 						</div>
 						<div class="settinglabel">
 							<div class="justifyleft">Task text matching buffer (characters) <span class="helpicon">?<span class="helptext">Recent prompt text considered when ranking cached tool schemas for relevance (1,000–50,000).</span></span></div>
-							<input title="MCP Tool Matching Text Buffer" type="number" id="mcp_tool_catalog_task_text_chars" class="form-control push-right" min="1000" max="50000" step="500" style="max-width:110px">
+							<input title="MCP Tool Matching Text Buffer" type="number" id="mcp_tool_catalog_task_text_chars" class="form-control push-right" min="1000" max="50000" step="500" style="max-width:140px">
 						</div>
 						<div class="settinglabel">
 							<div class="justifyleft">Maximum tools/list pages per provider <span class="helpicon">?<span class="helptext">Safety limit for paginated MCP discovery during an explicit refresh or a targeted cache-miss discovery (1–500).</span></span></div>
-							<input title="Maximum MCP Discovery Pages" type="number" id="mcp_tool_catalog_max_discovery_pages" class="form-control push-right" min="1" max="500" step="1" style="max-width:90px">
+							<input title="Maximum MCP Discovery Pages" type="number" id="mcp_tool_catalog_max_discovery_pages" class="form-control push-right" min="1" max="500" step="1" style="max-width:140px">
 						</div>
 						<div class="settinglabel"><div class="justifyleft" id="mcp_tool_catalog_status" style="font-size:11px;opacity:0.8;">Persistent catalog status unavailable.</div></div>
 						<div id="tools_list_container" class="tools_list_container">
@@ -37693,7 +37766,7 @@ function MCPToolCatalogStatus() {
 				<option value="detailed">Detailed</option>
 			</select>
 		</div>
-		<h4>Server-wide compaction artifact lifecycle</h4>
+		<h3>Server-wide compaction artifact lifecycle</h3>
 		<div class="settinglabel">
 			<div class="justifyleft">Age threshold before artifacts become stale (days) <span class="helpicon">?<span class="helptext">Global setting stored on the KoboldCpp server and shared by all Lite sessions/projects. Minimum: 1 day. Default: 30 days. The 24-hour minimum is also enforced by the backend.</span></span></div>
 			<input title="Artifact Stale Age Threshold" type="number" id="context_management_artifact_retention_days" class="form-control push-right" min="1" max="36500" step="1" value="30" style="max-width:110px" disabled>
@@ -37711,11 +37784,11 @@ function MCPToolCatalogStatus() {
 		</div>
 		<div class="settinglabel">
 			<div class="justifyleft">Save this policy globally on the connected KoboldCpp backend</div>
-			<button type="button" id="context_management_artifact_save_policy" class="btn btn-secondary push-right" onclick="context_management_save_artifact_policy_ui()" disabled>Save global policy</button>
+			<button type="button" id="context_management_artifact_save_policy" class="btn btn-primary push-right" onclick="context_management_save_artifact_policy_ui()" disabled>Save global policy</button>
 		</div>
 		<div class="settinglabel">
 			<div class="justifyleft">Apply the currently saved server policy now</div>
-				<button type="button" id="context_management_artifact_maintenance_now" class="btn btn-secondary push-right" onclick="context_management_run_artifact_lifecycle()" disabled>Run saved policy now</button>
+				<button type="button" id="context_management_artifact_maintenance_now" class="btn btn-primary push-right" onclick="context_management_run_artifact_lifecycle()" disabled>Run saved policy now</button>
 		</div>
 		<div class="settinglabel"><div class="justifyleft" id="context_management_support_info">Requires a KoboldCpp server with Automatic Context Management support.</div></div>
 
