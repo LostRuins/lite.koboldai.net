@@ -4639,6 +4639,8 @@ Current version indicated by LITEVER below.
 		context_management_normal_threshold: 60,
 		context_management_critical_threshold: 80,
 		context_management_reserve_percent: 20,
+		context_management_show_summary: true,
+		context_management_summary_detail: "standard",
 		stream_write_retries: 3, //additional bounded retries for transient KoboldCpp response-stream writes
 		tts_mode: 0, //0 is off
 		xtts_voice: "female_calm",
@@ -7512,6 +7514,7 @@ var context_management_startup_recovery_running = false;
 var context_management_last_status = null;
 var context_management_supported = false;
 var context_management_capabilities = null;
+var context_management_artifact_policy = null;
 var context_management_resume_prompt_key_prefix = "context_management_resume_";
 var context_management_pending_request_key_prefix = "context_management_user_request_";
 var context_management_continuity_cache = null;
@@ -7780,6 +7783,117 @@ async function context_management_request(method, route, payload = null, session
 	return data;
 }
 
+function context_management_render_artifact_policy(policy) {
+	context_management_artifact_policy = policy && typeof policy === "object" ? policy : null;
+	const days = document.getElementById("context_management_artifact_retention_days");
+	const mode = document.getElementById("context_management_artifact_lifecycle_mode");
+	const status = document.getElementById("context_management_artifact_status");
+	const runButton = document.getElementById("context_management_artifact_maintenance_now");
+	const saveButton = document.getElementById("context_management_artifact_save_policy");
+	const supported = !!(context_management_artifact_policy && context_management_backend_available());
+	if (days) {
+		days.disabled = !supported;
+		if (supported && Number.isFinite(Number(policy.retention_days))) days.value = String(policy.retention_days);
+	}
+	if (mode) {
+		mode.disabled = !supported;
+		if (supported && ["disabled", "mark_stale", "delete"].includes(String(policy.lifecycle_mode))) mode.value = String(policy.lifecycle_mode);
+	}
+	if (runButton) runButton.disabled = !supported;
+	if (saveButton) saveButton.disabled = !supported;
+	if (status) {
+		if (!supported) {
+			status.textContent = "Connect to a supported KoboldCpp server to manage its global artifact store.";
+		} else {
+			const stats = policy.artifacts || {};
+			const mib = (Number(stats.bytes || 0) / (1024 * 1024)).toFixed(2);
+			const ageDays = Number(policy.retention_days || 30);
+			const policyDescription = policy.lifecycle_mode === "disabled"
+				? "Artifacts are retained indefinitely; automatic aging and deletion are disabled."
+				: (policy.lifecycle_mode === "delete"
+					? "Eligible stale artifacts may be deleted after " + ageDays + " days."
+					: "Artifacts are marked stale after " + ageDays + " days and retained.");
+			status.textContent = "Global policy (all Lite sessions/projects on this backend): " + policyDescription + " Store: " + Number(stats.total || 0) + " artifacts (" + Number(stats.fresh || 0) + " current, " + Number(stats.stale || 0) + " stale), " + mib + " MiB. Stale artifacts remain readable by the model unless explicitly purged.";
+		}
+	}
+}
+
+async function context_management_load_artifact_policy() {
+	if (!context_management_backend_available()) {
+		context_management_render_artifact_policy(null);
+		return null;
+	}
+	try {
+		const policy = await context_management_request("GET", "artifacts/settings");
+		context_management_render_artifact_policy(policy);
+		return policy;
+	} catch (error) {
+		console.debug("Could not load server-wide compaction artifact policy:", error);
+		context_management_render_artifact_policy(null);
+		return null;
+	}
+}
+
+async function context_management_save_artifact_policy() {
+	if (!context_management_backend_available()) return null;
+	if (!context_management_artifact_policy) await context_management_load_artifact_policy();
+	if (!context_management_artifact_policy) return null;
+	const daysRaw = String(document.getElementById("context_management_artifact_retention_days").value || "").trim();
+	const retentionDays = Number(daysRaw);
+	const lifecycleMode = String(document.getElementById("context_management_artifact_lifecycle_mode").value || "mark_stale");
+	if (!/^\d+$/.test(daysRaw) || !Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 36500) {
+		throw new Error("Artifact age threshold must be a whole number from 1 to 36,500 days.");
+	}
+	if (!["disabled", "mark_stale", "delete"].includes(lifecycleMode)) throw new Error("Invalid artifact lifecycle mode.");
+	let confirmDestructive = false;
+	if (lifecycleMode === "delete") {
+		confirmDestructive = window.confirm("DESTRUCTIVE SETTING: artifacts older than " + retentionDays + " days may be permanently deleted. This can remove experiment outputs and require you to rerun work. Enable automatic deletion?");
+		if (!confirmDestructive) {
+			const mode = document.getElementById("context_management_artifact_lifecycle_mode");
+			if (mode && context_management_artifact_policy) mode.value = String(context_management_artifact_policy.lifecycle_mode || "mark_stale");
+			throw new Error("Automatic artifact deletion was not enabled.");
+		}
+	}
+	const result = await context_management_request("POST", "artifacts/settings", {
+		retention_days: retentionDays,
+		lifecycle_mode: lifecycleMode,
+		confirm_destructive: confirmDestructive
+	});
+	context_management_render_artifact_policy(result);
+	return result;
+}
+
+async function context_management_save_artifact_policy_ui() {
+	try {
+		const result = await context_management_save_artifact_policy();
+		if (!result) return;
+		const changes = result.lifecycle_result || {};
+		msgbox(
+			"Global artifact policy saved for this KoboldCpp backend. Mode: " + String(result.lifecycle_mode) + ". Age threshold: " + Number(result.retention_days || 30) + " days. Newly marked stale: " + Number(changes.marked_stale || 0) + ". Deleted: " + Number(changes.deleted || 0) + ".",
+			"Global Compaction Artifact Policy"
+		);
+	} catch (error) {
+		msgbox("Global artifact policy was not changed: " + String(error.message || error), "Artifact Policy Not Saved");
+	}
+}
+
+async function context_management_run_artifact_lifecycle() {
+	if (!context_management_backend_available()) return;
+	if (!context_management_artifact_policy) await context_management_load_artifact_policy();
+	if (!context_management_artifact_policy) return;
+	const mode = String(context_management_artifact_policy.lifecycle_mode || "mark_stale");
+	if (mode === "delete" && !window.confirm("This will permanently delete eligible stale compaction artifacts. This cannot be undone. Continue?")) return;
+	try {
+		const result = await context_management_request("POST", "artifacts/maintenance", {});
+		const policy = Object.assign({}, result.policy || {}, { artifacts: result.artifacts || {} });
+		context_management_render_artifact_policy(policy);
+		const changes = result.result || {};
+		msgbox("Artifact lifecycle completed. Marked stale: " + Number(changes.marked_stale || 0) + ". Deleted: " + Number(changes.deleted || 0) + ".", "Compaction Artifact Maintenance");
+	} catch (error) {
+		msgbox("Artifact lifecycle could not complete: " + String(error.message || error), "Compaction Artifact Maintenance Failed");
+	}
+}
+
 function context_management_get_config() {
 	return {
 		enabled: !!localsettings.context_management_enabled,
@@ -7924,6 +8038,24 @@ async function context_management_save_pending(meta) {
 	try { sessionStorage.setItem("koboldcpp_context_pending_old_session", meta.session_id); } catch (e) {}
 }
 
+async function context_management_get_compaction_snapshot(meta) {
+	if (!meta || !meta.session_id || !meta.ticket) throw new Error("Cannot capture a compaction snapshot without a session and maintenance ticket");
+	if (meta.compaction_snapshot_key && meta.compaction_snapshot_sha256) {
+		const saved = await context_management_read_verified(meta.compaction_snapshot_key, meta.compaction_snapshot_sha256);
+		if (!saved.value || typeof saved.value !== "object" || !Array.isArray(saved.value.messages)) {
+			throw new Error("Saved compaction snapshot is invalid; the original full-session archive remains available.");
+		}
+		return saved.value;
+	}
+	const snapshot = await context_management_build_snapshot();
+	const key = "context_compaction_snapshot_" + meta.session_id + "_" + meta.ticket;
+	const saved = await context_management_store_verified(key, snapshot);
+	meta.compaction_snapshot_key = saved.ref;
+	meta.compaction_snapshot_sha256 = saved.sha256;
+	await context_management_save_pending(meta);
+	return snapshot;
+}
+
 function context_management_has_tool_calls(response) {
 	try {
 		if (response && response.results && response.results[0] && response.results[0].tool_calls && response.results[0].tool_calls.length) return true;
@@ -7949,7 +8081,13 @@ async function context_management_build_snapshot() {
 	if (current_wi && current_wi.length) messages.push({ role: "world_information", content: JSON.stringify(current_wi) });
 	if (documentdb_data) messages.push({ role: "document_database", content: String(documentdb_data) });
 	if (gametext_arr && gametext_arr.length) {
-		messages.push({ role: "conversation_transcript", content: gametext_arr.map((entry, index) => "[ENTRY " + index + "]\n" + String(entry)).join("\n\n") });
+		// Keep each Lite transcript entry independently addressable. The backend
+		// may split an unusually large entry, but it must not flatten the entire
+		// conversation before token-aware MAP segmentation.
+		gametext_arr.forEach((entry, index) => {
+			const content = String(entry == null ? "" : entry);
+			if (content.trim()) messages.push({ role: "conversation_entry", index: index, content: content });
+		});
 	}
 	if (alt_gametext_branches && alt_gametext_branches.length) {
 		messages.push({ role: "alternative_conversation_branches", content: JSON.stringify(alt_gametext_branches) });
@@ -7971,6 +8109,45 @@ async function context_management_build_snapshot() {
 		continuity_ledger: continuityLedger,
 		messages: messages
 	};
+}
+
+function context_management_receipt_item_text(items, limit) {
+	if (!Array.isArray(items) || !items.length) return "None recorded";
+	const values = items.slice(0, limit).map(item => {
+		if (typeof item === "string") return item;
+		try { return JSON.stringify(item); } catch (e) { return String(item); }
+	});
+	const suffix = items.length > limit ? "\n… and " + (items.length - limit) + " more" : "";
+	return values.map((item, index) => (index + 1) + ". " + item).join("\n") + suffix;
+}
+
+function context_management_show_compaction_receipt(meta, checkpointState) {
+	if (localsettings.context_management_show_summary === false || !checkpointState || typeof checkpointState !== "object") return;
+	const detail = ["brief", "standard", "detailed"].includes(String(localsettings.context_management_summary_detail || "standard"))
+		? String(localsettings.context_management_summary_detail || "standard") : "standard";
+	const metadata = checkpointState.compaction_metadata && typeof checkpointState.compaction_metadata === "object" ? checkpointState.compaction_metadata : {};
+	const recovery = metadata.artifact_recovery && typeof metadata.artifact_recovery === "object" ? metadata.artifact_recovery : {};
+	const lines = ["The original conversation archive and compacted checkpoint were read back and hash-verified before session rollover."];
+	lines.push("Source entries: " + String(metadata.source_message_count == null ? "not reported" : metadata.source_message_count) +
+		" | MAP segments: " + String(metadata.source_chunk_count == null ? "not reported" : metadata.source_chunk_count) +
+		" | REDUCE levels: " + String(metadata.reduce_levels == null ? "not reported" : metadata.reduce_levels));
+	if (recovery.total_reused != null || recovery.total_generated != null) {
+		lines.push("Recovery artifacts: " + String(recovery.total_reused || 0) + " reused, " + String(recovery.total_generated || 0) + " newly generated.");
+	}
+	lines.push("Archive: " + String(meta && meta.archive_key || "verified") + "\nCheckpoint SHA-256: " + String(meta && meta.checkpoint_sha256 || "verified"));
+	const summary = String(checkpointState.summary || "").trim();
+	if (summary) lines.push("\nSummary\n" + summary.slice(0, detail === "brief" ? 1800 : detail === "standard" ? 3600 : 7000));
+	if (detail !== "brief") {
+		lines.push("\nDecisions (" + (Array.isArray(checkpointState.decisions) ? checkpointState.decisions.length : 0) + ")\n" + context_management_receipt_item_text(checkpointState.decisions, detail === "standard" ? 5 : 15));
+		lines.push("\nPending tasks (" + (Array.isArray(checkpointState.pending_tasks) ? checkpointState.pending_tasks.length : 0) + ")\n" + context_management_receipt_item_text(checkpointState.pending_tasks, detail === "standard" ? 5 : 20));
+		lines.push("\nOpen questions (" + (Array.isArray(checkpointState.open_questions) ? checkpointState.open_questions.length : 0) + ")\n" + context_management_receipt_item_text(checkpointState.open_questions, detail === "standard" ? 5 : 20));
+	}
+	if (detail === "detailed") {
+		lines.push("\nConstraints\n" + context_management_receipt_item_text(checkpointState.constraints, 20));
+		lines.push("\nEvidence references\n" + context_management_receipt_item_text(checkpointState.evidence_refs, 30));
+		lines.push("\nWarnings\n" + context_management_receipt_item_text(checkpointState.warnings, 20));
+	}
+	msgbox(lines.join("\n"), "Context Compaction Complete");
 }
 
 async function context_management_apply_rollover(meta, checkpointState) {
@@ -8029,7 +8206,12 @@ async function context_management_apply_rollover(meta, checkpointState) {
 	const oldRequestKey = context_management_pending_request_key(oldSessionId);
 	try { sessionStorage.removeItem(oldRequestKey); } catch (e) {}
 	try { await indexeddb_save(oldRequestKey, "", true); } catch (error) { console.warn("[ACM] Could not clear the old pending-request record:", error); }
+	if (meta.compaction_snapshot_key) {
+		try { await indexeddb_save(meta.compaction_snapshot_key, "", true); }
+		catch (error) { console.warn("[ACM] Could not clear the temporary compaction snapshot:", error); }
+	}
 	console.info("Context maintenance completed. The original session archive and compacted state were verified before rollover.");
+	context_management_show_compaction_receipt(meta, checkpointState);
 
 	if (resumePrompt) {
 		const resumeKey = context_management_resume_prompt_key_prefix + newSessionId;
@@ -8066,11 +8248,12 @@ async function context_management_sleep(milliseconds) {
 	return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(milliseconds) || 0)));
 }
 
-async function context_management_wait_for_compaction_job(operationId, sessionId, ticket) {
+async function context_management_wait_for_compaction_job(operationId, sessionId, ticket, recoverySnapshot = null) {
 	const id = String(operationId || "").trim();
 	if (!/^acm_[a-f0-9]{32}$/i.test(id)) throw new Error("Backend returned an invalid compaction operation_id");
 	let lastProgress = "";
 	let transportFailures = 0;
+	let recoveryAttempts = 0;
 	for (;;) {
 		let operation;
 		try {
@@ -8104,15 +8287,48 @@ async function context_management_wait_for_compaction_job(operationId, sessionId
 			}
 			return { operation: operation, result: result, checkpoint_sha256: digest };
 		}
+		if (["failed", "interrupted"].includes(state) && recoverySnapshot && recoveryAttempts < 1) {
+			recoveryAttempts++;
+			console.warn("[ACM] Resuming interrupted/failed compaction with the same operation ID; verified segment artifacts will be reused.", {
+				operation_id: id, previous_status: state, error: operation.error || null
+			});
+			const resumed = await context_management_request("POST", "compact", {
+				ticket: ticket,
+				snapshot: recoverySnapshot
+			}, sessionId);
+			if (!resumed || resumed.status !== "accepted" || resumed.operation_id !== id) {
+				throw new Error("Backend did not resume the existing compaction operation: " + JSON.stringify(resumed));
+			}
+			lastProgress = "";
+			continue;
+		}
 		if (["failed", "cancelled", "interrupted", "acknowledged"].includes(state)) {
 			const detail = String(operation.error || (state === "acknowledged" ? "The result was acknowledged before Lite saved its local checkpoint" : "No additional error details were returned"));
-			throw new Error("Backend compaction job " + state + ": " + detail);
+			const p = operation.progress && typeof operation.progress === "object" ? operation.progress : {};
+			const progressParts = [];
+			if (Number.isFinite(Number(p.map_completed)) && Number.isFinite(Number(p.map_total))) {
+				progressParts.push("MAP " + Number(p.map_completed) + "/" + Number(p.map_total));
+			}
+			if (Number.isFinite(Number(p.reduce_level)) && Number(p.reduce_level) > 0) {
+				progressParts.push("REDUCE level " + Number(p.reduce_level));
+			}
+			if (p.reused_artifacts != null || p.generated_artifacts != null) {
+				progressParts.push("artifacts: " + Number(p.reused_artifacts || 0) + " reused, " + Number(p.generated_artifacts || 0) + " generated");
+			}
+			if (p.failure_detail) progressParts.push("failure: " + String(p.failure_detail));
+			const progressDetail = progressParts.length ? "\nLast durable progress: " + progressParts.join("; ") : "";
+			throw new Error("Backend compaction job " + state + ": " + detail + progressDetail);
 		}
 		if (!["queued", "running", "cancel_requested"].includes(state)) {
 			throw new Error("Backend returned an unknown compaction job state: " + (state || "<empty>"));
 		}
 		const progress = operation.progress && typeof operation.progress === "object" ? operation.progress : {};
-		const progressKey = JSON.stringify({ status: state, phase: progress.phase || "", calls: progress.completed_model_calls, active: progress.active_model_call });
+		const progressKey = JSON.stringify({
+			status: state, phase: progress.phase || "", calls: progress.completed_model_calls,
+			active: progress.active_model_call, map_completed: progress.map_completed,
+			map_total: progress.map_total, map_reused: progress.map_reused,
+			reduce_level: progress.reduce_level, reused_artifacts: progress.reused_artifacts
+		});
 		if (progressKey !== lastProgress) {
 			console.info("[ACM] Backend compaction job progress:", { operation_id: id, status: state, progress: progress });
 			lastProgress = progressKey;
@@ -8276,17 +8492,19 @@ async function context_management_run(status, forceResume = false) {
 				delete meta.compaction_job_acknowledged;
 			}
 			if (meta.compaction_operation_id) {
+				const recoverySnapshot = await context_management_get_compaction_snapshot(meta);
 				const completed = await context_management_wait_for_compaction_job(
-					meta.compaction_operation_id, sessionId, meta.ticket
+					meta.compaction_operation_id, sessionId, meta.ticket, recoverySnapshot
 				);
 				compacted = completed.result;
 				meta.compaction_job_sha256 = completed.checkpoint_sha256;
 				meta.compaction_job_status = "succeeded";
 				await context_management_save_pending(meta);
 			} else {
+				const compactionSnapshot = await context_management_get_compaction_snapshot(meta);
 				const submitted = await context_management_request("POST", "compact", {
 					ticket: meta.ticket,
-					snapshot: await context_management_build_snapshot()
+					snapshot: compactionSnapshot
 				}, sessionId);
 				if (submitted && submitted.status === "compacted" && submitted.compacted_state && typeof submitted.compacted_state === "object") {
 					// Compatibility with synchronous context-management backends.
@@ -8299,7 +8517,7 @@ async function context_management_run(status, forceResume = false) {
 					meta.stage = "compaction_submitted";
 					await context_management_save_pending(meta);
 					const completed = await context_management_wait_for_compaction_job(
-						meta.compaction_operation_id, sessionId, meta.ticket
+						meta.compaction_operation_id, sessionId, meta.ticket, compactionSnapshot
 					);
 					compacted = completed.result;
 					meta.compaction_job_sha256 = completed.checkpoint_sha256;
@@ -20647,6 +20865,9 @@ function MCPToolCatalogStatus() {
 		document.getElementById("context_management_normal_threshold").value = localsettings.context_management_normal_threshold || 60;
 		document.getElementById("context_management_critical_threshold").value = localsettings.context_management_critical_threshold || 80;
 		document.getElementById("context_management_reserve_percent").value = localsettings.context_management_reserve_percent || 20;
+		document.getElementById("context_management_show_summary").checked = localsettings.context_management_show_summary !== false;
+		document.getElementById("context_management_summary_detail").value = ["brief", "standard", "detailed"].includes(String(localsettings.context_management_summary_detail || "standard")) ? String(localsettings.context_management_summary_detail || "standard") : "standard";
+		void context_management_load_artifact_policy();
 		const savedStreamWriteRetries = Number(localsettings.stream_write_retries);
 		document.getElementById("stream_write_retries").value = Number.isInteger(savedStreamWriteRetries) && savedStreamWriteRetries >= 0 && savedStreamWriteRetries <= 10 ? savedStreamWriteRetries : 3;
 		document.getElementById("invert_colors").checked = localsettings.invert_colors;
@@ -21643,12 +21864,16 @@ function MCPToolCatalogStatus() {
 		localsettings.context_management_normal_threshold = cmNormal;
 		localsettings.context_management_critical_threshold = cmCritical;
 		localsettings.context_management_reserve_percent = cmReserve;
+		localsettings.context_management_show_summary = document.getElementById("context_management_show_summary").checked ? true : false;
+		localsettings.context_management_summary_detail = ["brief", "standard", "detailed"].includes(document.getElementById("context_management_summary_detail").value) ? document.getElementById("context_management_summary_detail").value : "standard";
 		if (!/^\d+$/.test(streamWriteRetriesRaw) || !Number.isInteger(streamWriteRetries) || streamWriteRetries < 0 || streamWriteRetries > 10) {
 			msgbox("Stream-write retries must be a whole number from 0 to 10.", "Invalid Settings");
 			return;
 		}
 		localsettings.stream_write_retries = streamWriteRetries;
-		if (context_management_backend_available()) context_management_sync_config().catch(error => console.warn("Context-management settings were not synchronized:", error));
+		if (context_management_backend_available()) {
+			context_management_sync_config().catch(error => console.warn("Context-management settings were not synchronized:", error));
+		}
 		const catalogMaxTools = parseInt(document.getElementById("mcp_tool_catalog_max_exposed_tools").value, 10);
 		const catalogMaxSchemaChars = parseInt(document.getElementById("mcp_tool_catalog_max_schema_chars").value, 10);
 		const catalogTaskTextChars = parseInt(document.getElementById("mcp_tool_catalog_task_text_chars").value, 10);
@@ -37456,7 +37681,43 @@ function MCPToolCatalogStatus() {
 							<div class="justifyleft">Maintenance reserve (%) <span class="helpicon">?<span class="helptext">Reserve context capacity for archive verification and compaction generation. Default: 20%.</span></span></div>
 							<input title="Context Maintenance Reserve" type="number" id="context_management_reserve_percent" class="form-control push-right" min="5" max="35" step="1" style="max-width:90px">
 						</div>
-						<div class="settinglabel"><div class="justifyleft" id="context_management_support_info">Requires a KoboldCpp server with Automatic Context Management support.</div></div>
+						<div class="settinglabel">
+			<div class="justifyleft">Show compaction summary after rollover <span class="helpicon">?<span class="helptext">Displays a deterministic receipt from the verified compacted state. It does not invoke another model generation. Default: enabled.</span></span></div>
+			<input title="Show Compaction Summary" type="checkbox" id="context_management_show_summary" class="push-right">
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">Compaction summary detail</div>
+			<select title="Compaction Summary Detail" id="context_management_summary_detail" class="form-control push-right" style="max-width:180px">
+				<option value="brief">Brief</option>
+				<option value="standard">Standard</option>
+				<option value="detailed">Detailed</option>
+			</select>
+		</div>
+		<h4>Server-wide compaction artifact lifecycle</h4>
+		<div class="settinglabel">
+			<div class="justifyleft">Age threshold before artifacts become stale (days) <span class="helpicon">?<span class="helptext">Global setting stored on the KoboldCpp server and shared by all Lite sessions/projects. Minimum: 1 day. Default: 30 days. The 24-hour minimum is also enforced by the backend.</span></span></div>
+			<input title="Artifact Stale Age Threshold" type="number" id="context_management_artifact_retention_days" class="form-control push-right" min="1" max="36500" step="1" value="30" style="max-width:110px" disabled>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">When artifacts reach the age threshold <span class="helpicon">?<span class="helptext">Mark stale preserves every artifact and keeps it available for model extraction. An unchanged artifact can be refreshed by validating its input hash; changed inputs create a new version while the old version remains accessible. Delete is destructive and requires confirmation.</span></span></div>
+			<select title="Global Artifact Lifecycle Mode" id="context_management_artifact_lifecycle_mode" class="form-control push-right" style="max-width:260px" disabled>
+				<option value="mark_stale" selected>Mark stale and retain (recommended)</option>
+				<option value="disabled">Never age or delete automatically</option>
+				<option value="delete">Delete stale artifacts (destructive)</option>
+			</select>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft" id="context_management_artifact_status">Connect to a supported KoboldCpp server to manage its global artifact store.</div>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">Save this policy globally on the connected KoboldCpp backend</div>
+			<button type="button" id="context_management_artifact_save_policy" class="btn btn-secondary push-right" onclick="context_management_save_artifact_policy_ui()" disabled>Save global policy</button>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">Apply the currently saved server policy now</div>
+				<button type="button" id="context_management_artifact_maintenance_now" class="btn btn-secondary push-right" onclick="context_management_run_artifact_lifecycle()" disabled>Run saved policy now</button>
+		</div>
+		<div class="settinglabel"><div class="justifyleft" id="context_management_support_info">Requires a KoboldCpp server with Automatic Context Management support.</div></div>
 
 						<h3>HTTP Streaming Resilience</h3>
 						<div class="settinglabel">
