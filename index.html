@@ -7507,6 +7507,9 @@ Current version indicated by LITEVER below.
 var context_management_session_id = null;
 var context_management_turn_continuation = false;
 var context_management_poll_in_progress = false;
+var context_management_status_poll_timer = null;
+var context_management_status_poll_interval_ms = 5000;
+var context_management_last_status_signature = "";
 var context_management_maintenance_in_progress = false;
 var context_management_pending = false;
 var context_management_resume_required = false;
@@ -7526,6 +7529,7 @@ var context_management_continuity_write = Promise.resolve();
 var context_management_continuity_failure = null;
 var context_management_active_task_id = "";
 var context_management_last_request_capture = { task_id: "", text: "", at: 0, response_seen: false };
+var context_management_internal_resume_dispatch = false;
 
 function context_management_continuity_key(sessionId) {
 	return "context_continuity_ledger_" + String(sessionId || context_management_get_session_id());
@@ -7599,6 +7603,67 @@ function context_management_queue_continuity_update(sessionId, updater) {
 	return context_management_continuity_write;
 }
 
+function context_management_parse_autonomous_budget(requestText) {
+	const text = String(requestText || "");
+	// Only infer autonomous execution from an explicit finite duration AND an
+	// explicit work/research verb. Ordinary requests containing dates or times
+	// must not be converted into autonomous jobs.
+	const durationPattern = /\b(?:for|over|during|spend(?:ing)?|work(?:ing)?|run(?:ning)?)\s+(?:the\s+next\s+)?(\d+(?:\.\d+)?|a\s+couple(?:\s+of)?|couple(?:\s+of)?|a\s+few|few|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b/i;
+	const match = text.match(durationPattern);
+	if (!match) return null;
+	const negativeIntent = /\b(?:no\s+need\s+to|not\s+necessary\s+to|do\s+not|don't|never|avoid)\s+(?:spend(?:ing)?|work(?:ing)?|run(?:ning)?|research\w*|investigat\w*|search\w*|dig(?:ging)?|look(?:ing)?|explor\w*|gather\w*|collect\w*|monitor\w*|track\w*|analy[sz]\w*|process\w*)\b/i;
+	if (negativeIntent.test(text)) return null;
+	const workIntent = /\b(research|investigat\w*|search\w*|dig(?:ging)?|look(?:ing)?\s+(?:for|into)|explor\w*|gather\w*|collect\w*|monitor\w*|track\w*|analy[sz]\w*|process\w*|work\s+on|keep\s+(?:working|searching|researching|digging)|continue\s+(?:working|searching|researching|investigating))\b/i;
+	if (!workIntent.test(text)) return null;
+	const numberWords = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, "a couple": 2, "a couple of": 2, "couple": 2, "couple of": 2, "a few": 3, "few": 3 };
+	let amount;
+	const rawAmount = String(match[1] || "").toLowerCase().replace(/\s+/g, " ").trim();
+	if (/^\d/.test(rawAmount)) amount = Number(rawAmount);
+	else amount = numberWords[rawAmount];
+	if (!Number.isFinite(amount) || amount <= 0) return null;
+	const unit = String(match[2] || "").toLowerCase();
+	let multiplier = 1;
+	if (/^min/.test(unit)) multiplier = 60;
+	else if (/^(?:h|hr)/.test(unit)) multiplier = 3600;
+	else if (/^day/.test(unit)) multiplier = 86400;
+	const durationSeconds = Math.round(amount * multiplier);
+	// Keep this feature bounded. Extremely long or accidental durations are not
+	// silently converted into unattended, indefinitely running tasks.
+	if (durationSeconds < 60 || durationSeconds > 30 * 86400) return null;
+	const now = new Date().toISOString();
+	return {
+		mode: "autonomous",
+		status: "active",
+		requested_duration_seconds: durationSeconds,
+		remaining_seconds: durationSeconds,
+		started_at: now,
+		active_started_at: now,
+		paused_at: "",
+		last_activity_at: now,
+		last_resumed_at: now,
+		resume_count: 0,
+		detection: "explicit_duration_and_work_intent"
+	};
+}
+
+function context_management_format_duration(seconds) {
+	const value = Math.max(0, Math.floor(Number(seconds) || 0));
+	const hours = Math.floor(value / 3600);
+	const minutes = Math.floor((value % 3600) / 60);
+	const secs = value % 60;
+	const parts = [];
+	if (hours) parts.push(hours + " hour" + (hours === 1 ? "" : "s"));
+	if (minutes) parts.push(minutes + " minute" + (minutes === 1 ? "" : "s"));
+	if (!hours && !minutes) parts.push(secs + " second" + (secs === 1 ? "" : "s"));
+	return parts.join(" ");
+}
+
+function context_management_get_task_request(task) {
+	if (!task || !task.request) return "";
+	if (typeof task.request === "string") return task.request.trim();
+	return String(task.request.content || task.request.text || "").trim();
+}
+
 function context_management_record_user_request(requestText) {
 	// Preserve the exact submitted text, including leading/trailing whitespace.
 	// Whitespace-only submissions are not tasks.
@@ -7624,11 +7689,12 @@ function context_management_record_user_request(requestText) {
 	context_management_active_task_id = taskId;
 	context_management_last_request_capture = { task_id: taskId, text: request, at: nowMs, response_seen: false };
 	const now = new Date().toISOString();
+	const execution = context_management_parse_autonomous_budget(request);
 	const task = {
 		task_id: taskId,
 		created_at: now,
 		updated_at: now,
-		task_state: "unassessed",
+		task_state: execution ? "active_autonomous" : "unassessed",
 		request: {
 			representation: "verbatim",
 			content: request,
@@ -7636,9 +7702,17 @@ function context_management_record_user_request(requestText) {
 		},
 		response: null,
 		events: [],
-		related_task_ids: []
+		related_task_ids: [],
+		execution: execution
 	};
 	return context_management_queue_continuity_update(sid, async ledger => {
+		const previous = ledger.tasks.find(item => item.task_id === ledger.active_task_id);
+		if (previous && previous.task_id !== taskId && previous.execution && previous.execution.mode === "autonomous" && ["active", "paused_for_compaction"].includes(previous.execution.status)) {
+			previous.execution.status = "superseded";
+			previous.execution.active_started_at = "";
+			previous.updated_at = now;
+			previous.task_state = "superseded";
+		}
 		if (!ledger.tasks.some(item => item.task_id === taskId)) ledger.tasks.push(task);
 		ledger.active_task_id = taskId;
 	}).then(() => taskId).catch(error => {
@@ -7694,6 +7768,9 @@ function context_management_record_task_event(kind, content, metadata) {
 		if (!task) throw new Error("Active task " + taskId + " is missing from the continuity ledger.");
 		if (!Array.isArray(task.events)) task.events = [];
 		task.events.push(event);
+		if (task.execution && task.execution.mode === "autonomous" && task.execution.status === "active") {
+			task.execution.last_activity_at = event.created_at;
+		}
 		task.updated_at = event.created_at;
 		ledger.active_task_id = taskId;
 	}).then(() => true).catch(error => {
@@ -8005,6 +8082,7 @@ function context_management_pending_request_key(sessionId) {
 }
 
 function context_management_capture_pending_user_request(value) {
+	if (context_management_internal_resume_dispatch) return false;
 	const request = String(value || "").trim();
 	// Empty-input internal continuations (idle generation, tool follow-up,
 	// regeneration, etc.) must never erase the last explicit user request.
@@ -8041,6 +8119,95 @@ async function context_management_save_pending(meta) {
 	try { sessionStorage.setItem("koboldcpp_context_pending_old_session", meta.session_id); } catch (e) {}
 }
 
+async function context_management_prepare_autonomous_task_for_compaction(snapshot, meta) {
+	if (!snapshot || !snapshot.continuity_ledger || typeof snapshot.continuity_ledger !== "object") return null;
+	const ledger = snapshot.continuity_ledger;
+	const activeId = String(ledger.active_task_id || context_management_active_task_id || "");
+	const task = Array.isArray(ledger.tasks) ? ledger.tasks.find(item => item && item.task_id === activeId) : null;
+	if (!task) return null;
+	// Backfill requests captured by an earlier Lite build. This lets an
+	// autonomous task already in progress when the patch is deployed receive
+	// the same continuation behavior at its next compaction.
+	if (!task.execution) {
+		const recoveredExecution = context_management_parse_autonomous_budget(context_management_get_task_request(task));
+		if (recoveredExecution) {
+			const createdAt = Date.parse(task.created_at || "");
+			if (Number.isFinite(createdAt)) {
+				recoveredExecution.started_at = new Date(createdAt).toISOString();
+				recoveredExecution.active_started_at = recoveredExecution.started_at;
+			}
+			task.execution = recoveredExecution;
+			task.task_state = "active_autonomous";
+		}
+	}
+	if (!task.execution || task.execution.mode !== "autonomous") return null;
+	const execution = task.execution;
+	if (!["active", "paused_for_compaction"].includes(String(execution.status || ""))) return null;
+	const nowMs = Date.now();
+	let remaining = Number(execution.remaining_seconds);
+	if (!Number.isFinite(remaining)) remaining = Number(execution.requested_duration_seconds);
+	if (execution.status === "active") {
+		const activeStarted = Date.parse(execution.active_started_at || execution.last_resumed_at || execution.started_at || "");
+		if (Number.isFinite(activeStarted)) remaining -= Math.max(0, (nowMs - activeStarted) / 1000);
+	}
+	remaining = Math.max(0, Math.floor(remaining));
+	if (remaining <= 0) {
+		execution.status = "completed";
+		execution.remaining_seconds = 0;
+		execution.active_started_at = "";
+		execution.paused_at = "";
+		task.task_state = "completed";
+		task.updated_at = new Date(nowMs).toISOString();
+		await context_management_save_continuity_ledger(snapshot.session_id, ledger);
+		return null;
+	}
+	const now = new Date(nowMs).toISOString();
+	const exactRequest = context_management_get_task_request(task);
+	if (!exactRequest) throw new Error("Active autonomous task has no recoverable verbatim request; refusing to roll over without its exact instruction.");
+	execution.status = "paused_for_compaction";
+	execution.remaining_seconds = remaining;
+	execution.active_started_at = "";
+	execution.paused_at = now;
+	task.task_state = "active_autonomous";
+	task.updated_at = now;
+	await context_management_save_continuity_ledger(snapshot.session_id, ledger);
+	const control = {
+		task_id: task.task_id,
+		mode: "autonomous",
+		status: "paused_for_compaction",
+		requested_duration_seconds: Number(execution.requested_duration_seconds) || remaining,
+		remaining_seconds: remaining,
+		started_at: String(execution.started_at || task.created_at || now),
+		paused_at: now,
+		resume_count: Number(execution.resume_count || 0)
+	};
+	snapshot.metadata = snapshot.metadata && typeof snapshot.metadata === "object" ? snapshot.metadata : {};
+	snapshot.metadata.resume_required = true;
+	snapshot.metadata.pending_user_request = exactRequest;
+	snapshot.metadata.autonomous_task = control;
+	meta.resume_required = true;
+	meta.pending_user_request = exactRequest;
+	meta.autonomous_task = control;
+	context_management_resume_required = true;
+	context_management_pending_user_request = exactRequest;
+	context_management_active_task_id = task.task_id;
+	await context_management_save_pending(meta);
+	return control;
+}
+
+function context_management_restore_autonomous_control_from_snapshot(snapshot, meta) {
+	const metadata = snapshot && snapshot.metadata && typeof snapshot.metadata === "object" ? snapshot.metadata : {};
+	const control = metadata.autonomous_task && typeof metadata.autonomous_task === "object" ? metadata.autonomous_task : null;
+	if (!control || control.mode !== "autonomous" || !Number.isFinite(Number(control.remaining_seconds))) return false;
+	meta.autonomous_task = control;
+	meta.resume_required = true;
+	meta.pending_user_request = String(metadata.pending_user_request || meta.pending_user_request || "").trim();
+	context_management_resume_required = true;
+	if (meta.pending_user_request) context_management_pending_user_request = meta.pending_user_request;
+	context_management_active_task_id = String(control.task_id || context_management_active_task_id || "");
+	return !!meta.pending_user_request;
+}
+
 async function context_management_get_compaction_snapshot(meta) {
 	if (!meta || !meta.session_id || !meta.ticket) throw new Error("Cannot capture a compaction snapshot without a session and maintenance ticket");
 	if (meta.compaction_snapshot_key && meta.compaction_snapshot_sha256) {
@@ -8048,9 +8215,15 @@ async function context_management_get_compaction_snapshot(meta) {
 		if (!saved.value || typeof saved.value !== "object" || !Array.isArray(saved.value.messages)) {
 			throw new Error("Saved compaction snapshot is invalid; the original full-session archive remains available.");
 		}
+		context_management_restore_autonomous_control_from_snapshot(saved.value, meta);
 		return saved.value;
 	}
 	const snapshot = await context_management_build_snapshot();
+	// A finite-duration autonomous task is application-owned continuation state.
+	// Pause its execution budget before maintenance so compaction time does not
+	// consume the requested work window, then mark the exact original request as
+	// resumable in the backend control metadata.
+	await context_management_prepare_autonomous_task_for_compaction(snapshot, meta);
 	const key = "context_compaction_snapshot_" + meta.session_id + "_" + meta.ticket;
 	const saved = await context_management_store_verified(key, snapshot);
 	meta.compaction_snapshot_key = saved.ref;
@@ -8070,8 +8243,13 @@ function context_management_has_tool_calls(response) {
 }
 
 function context_management_is_safe_turn_boundary() {
-	return !pending_response_id && !poll_in_progress && !toolcall_waiting_approve &&
-		!context_management_turn_continuation && !context_management_has_tool_calls(last_response_obj);
+	// last_response_obj is the last completed model response, not a live execution
+	// indicator. It can continue to contain tool_calls after Lite has completed
+	// those calls (or after a direct-display path), so using it here can starve
+	// maintenance indefinitely. Live provider/internal tool execution is marked by
+	// pending_response_id; generation polling and approval have their own flags.
+	// context_management_turn_continuation is also only a backend header hint.
+	return !pending_response_id && !poll_in_progress && !toolcall_waiting_approve;
 }
 
 async function context_management_build_snapshot() {
@@ -8137,6 +8315,9 @@ function context_management_build_compaction_receipt(meta, checkpointState) {
 	if (recovery.total_reused != null || recovery.total_generated != null) {
 		lines.push("Recovery artifacts: " + String(recovery.total_reused || 0) + " reused, " + String(recovery.total_generated || 0) + " newly generated.");
 	}
+	if (meta && meta.autonomous_task && Number(meta.autonomous_task.remaining_seconds) > 0) {
+		lines.push("Autonomous task " + String(meta.autonomous_task.task_id || "") + " paused safely for rollover; remaining work budget: " + context_management_format_duration(meta.autonomous_task.remaining_seconds) + ". It will be resumed automatically.");
+	}
 	lines.push("Archive: " + String(meta && meta.archive_key || "verified") + "\nCheckpoint SHA-256: " + String(meta && meta.checkpoint_sha256 || "verified"));
 	const summary = String(checkpointState.summary || "").trim();
 	if (summary) lines.push("\nSummary\n" + summary.slice(0, detail === "brief" ? 1800 : detail === "standard" ? 3600 : 7000));
@@ -8158,7 +8339,7 @@ function context_management_append_compaction_receipt(meta, checkpointState) {
 	const receipt = context_management_build_compaction_receipt(meta, checkpointState);
 	if (!receipt) return false;
 	const note = "[Context compaction receipt — system-generated continuity record; this is not a new user request.]\n\n" + receipt +
-		"\n\nThis note records the prior session's compacted state. Use the verified Memory as continuity context and wait for the user's next instruction unless an exact pending user request is being resumed.";
+		"\n\nThis note records the prior session's compacted state. Use verified Memory as continuity context. If the application submits an explicit continuation prompt for an active autonomous task, resume that same task using its remaining time budget; do not wait for another user message or restart its original duration. Otherwise, wait for the user's next instruction.";
 	if (localsettings.opmode === 3) {
 		const speaker = String(localsettings.chatopponent || "Assistant").trim() || "Assistant";
 		gametext_arr.push("\n" + speaker + ": " + note);
@@ -8192,8 +8373,27 @@ async function context_management_apply_rollover(meta, checkpointState) {
 	const oldSessionId = meta.session_id;
 	const newSessionId = meta.new_session_id;
 	if (checkpointState.continuity_ledger) {
-		await context_management_save_continuity_ledger(newSessionId, checkpointState.continuity_ledger);
-		context_management_active_task_id = String(checkpointState.continuity_ledger.active_task_id || "");
+		const ledger = checkpointState.continuity_ledger;
+		const autonomous = meta.autonomous_task && typeof meta.autonomous_task === "object" ? meta.autonomous_task : null;
+		if (autonomous && Array.isArray(ledger.tasks)) {
+			const activeTask = ledger.tasks.find(item => item && item.task_id === autonomous.task_id);
+			if (activeTask) {
+				const execution = activeTask.execution && typeof activeTask.execution === "object" ? activeTask.execution : {};
+				execution.mode = "autonomous";
+				execution.status = "active";
+				execution.requested_duration_seconds = Number(autonomous.requested_duration_seconds || execution.requested_duration_seconds) || Number(autonomous.remaining_seconds);
+				execution.remaining_seconds = Math.max(0, Math.floor(Number(autonomous.remaining_seconds) || 0));
+				execution.active_started_at = new Date().toISOString();
+				execution.last_resumed_at = execution.active_started_at;
+				execution.paused_at = "";
+				execution.resume_count = Number(autonomous.resume_count || execution.resume_count || 0) + 1;
+				activeTask.execution = execution;
+				activeTask.task_state = "active_autonomous";
+				ledger.active_task_id = activeTask.task_id;
+			}
+		}
+		await context_management_save_continuity_ledger(newSessionId, ledger);
+		context_management_active_task_id = String(ledger.active_task_id || "");
 	}
 	if (meta.resume_required) {
 		// Carry the exact active task into the new session before resetting the old one.
@@ -8219,9 +8419,22 @@ async function context_management_apply_rollover(meta, checkpointState) {
 	if (meta.resume_required) {
 		// This instruction is application-owned control text. Never execute a
 		// model-generated resume_instruction or synthesize a task from old memory.
-		resumePrompt = "Continue by addressing the exact pending user request below. " +
-			"Use compacted Memory as supporting context only; do not substitute or resume " +
-			"another task mentioned in older summaries.\n\nPending user request:\n" + pendingRequest;
+		const autonomous = meta.autonomous_task && typeof meta.autonomous_task === "object" ? meta.autonomous_task : null;
+		if (autonomous && Number(autonomous.remaining_seconds) > 0) {
+			const remaining = Math.max(1, Math.floor(Number(autonomous.remaining_seconds)));
+			const resumeAt = new Date().toISOString();
+			const deadline = new Date(Date.now() + remaining * 1000).toISOString();
+			resumePrompt = "APPLICATION-CONTROLLED CONTINUATION: resume the same explicitly requested autonomous task. This is not a new task. " +
+				"The original work budget was " + context_management_format_duration(autonomous.requested_duration_seconds) +
+				"; remaining work budget is " + context_management_format_duration(remaining) + ". " +
+				"Compaction time was paused and is not deducted. Resume time: " + resumeAt + "; remaining-budget deadline: " + deadline + ". " +
+				"Do not restart the original duration, redo completed experiments, or switch to another task. Continue from verified Memory, prior evidence, and pending tasks. " +
+				"Continue working until the remaining budget expires or the objective is demonstrably completed.\n\nExact original user request:\n" + pendingRequest;
+		} else {
+			resumePrompt = "Continue by addressing the exact pending user request below. " +
+				"Use compacted Memory as supporting context only; do not substitute or resume " +
+				"another task mentioned in older summaries.\n\nPending user request:\n" + pendingRequest;
+		}
 	}
 	if (resumePrompt) {
 		await context_management_store_verified(context_management_resume_prompt_key_prefix + newSessionId, resumePrompt);
@@ -8253,7 +8466,9 @@ async function context_management_apply_rollover(meta, checkpointState) {
 					// Mark at-most-once dispatch before submitting to avoid duplicate
 					// work after a browser crash between send and local acknowledgement.
 					await indexeddb_save(resumeKey, "", true);
-					submit_generation(savedPrompt);
+					context_management_internal_resume_dispatch = true;
+					try { submit_generation(savedPrompt); }
+					finally { context_management_internal_resume_dispatch = false; }
 				}
 			} catch (error) {
 				console.error("Automatic resume could not be submitted. The compacted state remains in Memory.", error);
@@ -8669,17 +8884,56 @@ async function context_management_run(status, forceResume = false) {
 	}
 }
 
+function context_management_stop_status_poll() {
+	if (context_management_status_poll_timer) {
+		clearTimeout(context_management_status_poll_timer);
+		context_management_status_poll_timer = null;
+	}
+}
+
+function context_management_schedule_status_poll(delayMs = context_management_status_poll_interval_ms) {
+	if (context_management_status_poll_timer) return;
+	if (!context_management_backend_available() || !context_management_supported || !localsettings.context_management_enabled) return;
+	const delay = Math.max(1000, Math.min(30000, Number(delayMs) || context_management_status_poll_interval_ms));
+	context_management_status_poll_timer = setTimeout(async () => {
+		context_management_status_poll_timer = null;
+		if (!context_management_backend_available() || !context_management_supported || !localsettings.context_management_enabled) return;
+		try {
+			await context_management_poll(false);
+		} catch (error) {
+			console.warn("[ACM] Independent status poll failed; the next scheduled check will retry:", error);
+		} finally {
+			context_management_schedule_status_poll(context_management_status_poll_interval_ms);
+		}
+	}, delay);
+}
+
 async function context_management_poll(forceResume = false) {
 	if (!context_management_backend_available() || !context_management_supported || context_management_poll_in_progress || context_management_maintenance_in_progress) return;
 	if (!localsettings.context_management_enabled && !forceResume) {
 		const currentMeta = await context_management_load_pending(context_management_get_session_id());
 		if (!currentMeta) return;
 	}
-	if (context_management_has_tool_calls(last_response_obj)) return;
+	// Always read backend context status, even when the last completed model
+	// response contained tool_calls. Tool execution is separately represented by
+	// pending_response_id / approval state; skipping the status request here meant
+	// long tool-driven autonomous tasks could never observe maintenance_due.
 	context_management_poll_in_progress = true;
 	try {
 		const status = await context_management_request("GET", "status");
 		context_management_last_status = status;
+		const statusSignature = [status.state, status.utilization_percent, status.used_tokens, status.context_limit].join("|");
+		if (statusSignature !== context_management_last_status_signature) {
+			context_management_last_status_signature = statusSignature;
+			console.info("[ACM] Context status:", {
+				state: status.state, utilization_percent: status.utilization_percent,
+				used_tokens: status.used_tokens, context_limit: status.context_limit,
+				normal_threshold_percent: status.normal_threshold_percent,
+				critical_threshold_percent: status.critical_threshold_percent,
+				turn_continuation: context_management_turn_continuation,
+				safe_turn_boundary: context_management_is_safe_turn_boundary()
+			});
+		}
 		if (["maintenance_due", "critical", "maintenance_failed", "maintenance", "rollover_ready", "archived"].includes(status.state)) {
 			context_management_pending = true;
 			if (context_management_is_safe_turn_boundary()) context_management_run(status, forceResume);
@@ -8694,6 +8948,7 @@ async function context_management_poll(forceResume = false) {
 		if (!String(error.message || error).includes("HTTP 404")) console.debug("Context-management status unavailable:", error);
 	} finally {
 		context_management_poll_in_progress = false;
+		context_management_schedule_status_poll();
 	}
 }
 
@@ -8765,8 +9020,23 @@ async function context_management_startup_recovery() {
 		const resumeKey = context_management_resume_prompt_key_prefix + sid;
 		const resumePrompt = await indexeddb_load(resumeKey, null);
 		if (typeof resumePrompt === "string" && resumePrompt) {
+			// Restore the exact active task and its ledger identity before dispatch.
+			// This path covers a browser restart between verified rollover and the
+			// scheduled continuation; without it, subsequent tool events would not
+			// be attached to the original task.
+			await context_management_restore_pending_user_request(sid);
+			const restoredLedger = await context_management_load_continuity_ledger(sid);
+			context_management_active_task_id = String(restoredLedger.active_task_id || "");
+			if (!context_management_pending_user_request && context_management_active_task_id) {
+				const activeTask = restoredLedger.tasks.find(task => task && task.task_id === context_management_active_task_id);
+				context_management_pending_user_request = context_management_get_task_request(activeTask);
+			}
 			await indexeddb_save(resumeKey, "", true);
-			setTimeout(() => submit_generation(resumePrompt), 500);
+			setTimeout(() => {
+				context_management_internal_resume_dispatch = true;
+				try { submit_generation(resumePrompt); }
+				finally { context_management_internal_resume_dispatch = false; }
+			}, 500);
 			return;
 		}
 
@@ -8789,7 +9059,12 @@ async function context_management_startup_recovery() {
 			return;
 		}
 		await context_management_sync_config();
-		context_management_poll(false);
+		if (localsettings.context_management_enabled) {
+			context_management_schedule_status_poll(1000);
+			void context_management_poll(false);
+		} else {
+			context_management_stop_status_poll();
+		}
 	} catch (error) {
 		console.warn("Context-management startup recovery was not completed; no session data was reset.", error);
 	} finally {
@@ -11887,7 +12162,11 @@ function MCPToolCatalogToolDefinitionsForModel(taskText) {
 		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
 			if (!tool || !tool.function || !tool.function.name || disabled.includes(tool.function.name)) continue;
-			candidates.push({ url, tool, schema: { type: "function", function: MCPToolCatalogClone(tool.function) } });
+			// Expose the provider's actual registered schema unchanged. Tool selection
+			// remains capability- and schema-driven; Lite does not impose provider- or
+			// tool-name-specific routing policies.
+			const exposedFunction = MCPToolCatalogClone(tool.function);
+			candidates.push({ url, tool, schema: { type: "function", function: exposedFunction } });
 		}
 	}
 	// Apply relevance and schema-size limits regardless of whether the
@@ -12345,15 +12624,30 @@ function MCPToolCatalogValidateToolArguments(tool, args) {
 }
 
 function MCPToolCatalogArgumentErrorResponse(toolName, validation) {
+	const issues = Array.isArray(validation && validation.issues) ? validation.issues : [];
+	const schema = validation && validation.schema ? validation.schema : { type: "object", properties: {} };
 	return {
 		ok: false,
 		status: "invalid_tool_arguments",
 		error_class: "argument_schema_mismatch",
 		tool_name: toolName,
 		executed: false,
-		issues: validation.issues,
-		argument_schema: validation.schema,
-		instruction: "The tool was not executed. Correct the arguments using the actual provider schema below. Keep the exact advertised tool name; do not substitute another tool unless its schema is separately resolved."
+		execution: { status: "not_executed", provider_call_made: false, provider_result_received: false },
+		issues,
+		argument_schema: schema,
+		reason: {
+			code: "arguments_do_not_match_advertised_schema",
+			explanation: "Lite rejected the arguments locally before contacting the provider. The tool name is valid, but one or more supplied fields violate its advertised input schema.",
+			retry_decision: "retry_same_tool_with_corrected_arguments",
+			retry_after_ms: 0,
+			next_action: "invoke_same_tool_with_corrected_arguments",
+			target_tool: String(toolName || ""),
+			argument_strategy: "Preserve valid values, correct only the reported paths, include all schema-required fields, and remove fields prohibited by the schema.",
+			reuse_original_arguments_unchanged: false,
+			corrections_required: issues,
+			do_not_repeat_catalog_discovery: true
+		},
+		instruction: "The tool was not executed. Use reason.next_action and reason.corrections_required: correct the listed argument paths against argument_schema, then make a NEW call to the SAME tool name. Do not repeat catalog discovery and do not claim success."
 	};
 }
 
@@ -12405,6 +12699,110 @@ function MCPToolCatalogNameAlternativeResponse(requestedName, matches, refreshed
 				? "No exact name was required. These are ranked provider-advertised tools whose names and descriptions may satisfy the requested capability: " + exposed.map(name => "`" + name + "`").join(", ") + ". Inspect each actual schema and select the best match. Adapt arguments exactly; do not execute an alternative merely because it was suggested."
 				: "The requested tool name is not advertised verbatim. The actual provider tool schema(s) " + exposed.map(name => "`" + name + "`").join(", ") + " have been staged for the immediately following generation. Inspect the exposed schema and adapt the arguments to its exact required fields. Do not reuse the requested tool's arguments blindly or invent aliases.")
 			: "Similar provider tools exist but are disabled in user settings. Do not invoke them; ask the user to enable the appropriate tool."
+	};
+}
+
+
+// A catalog match is not a provider execution. Keep these states distinct in
+// the actual tool-call response so the model cannot mistake schema discovery
+// for a completed side effect such as ingestion or persistence.
+function MCPToolCatalogBuildNotExecutedResponse(requestedToolName, resolution, failureContext) {
+	resolution = resolution && typeof resolution === "object" ? resolution : {};
+	const matches = Array.isArray(resolution.matches) ? resolution.matches : [];
+	const exposed = Array.isArray(resolution.exposed_tool_names) ? resolution.exposed_tool_names : [];
+	const stagedSet = new Set(exposed);
+	const candidateTools = matches.filter(match => match && !match.disabled).map(match => ({
+		tool_name: String(match.callable_name || match.alias || match.original_name || ""),
+		original_name: String(match.original_name || ""),
+		provider_id: String(match.provider_id || ""),
+		server_identity: String(match.server_identity || ""),
+		description: String(match.description || "").slice(0, 500),
+		argument_schema: match.argument_schema || match.input_schema || { type: "object", properties: {} },
+		match_type: String(match.match_type || "name_similarity"),
+		match_score: Number(match.score || match.match_score || 0),
+		staged: stagedSet.has(String(match.callable_name || match.alias || match.original_name || ""))
+	})).filter(candidate => candidate.tool_name && (candidate.staged || exposed.length === 0));
+	const stagedCandidates = candidateTools.filter(candidate => candidate.staged);
+	const retryable = stagedCandidates.length > 0 && resolution.schema_staged === true;
+	const resolutionStatus = String(resolution.status || "resolution_unavailable");
+	let reason;
+	if (retryable) {
+		const single = stagedCandidates.length === 1;
+		reason = {
+			code: single ? "requested_tool_name_not_registered_candidate_found" : "requested_tool_name_not_registered_multiple_candidates_found",
+			explanation: "The requested function name is not in Lite's active route table. The provider operation was never called. The catalog resolver found real, enabled provider-advertised alternatives and staged their schemas for the next generation.",
+			retry_decision: single ? "retry_with_candidate_tool" : "select_candidate_then_retry",
+			retry_after_ms: 0,
+			next_action: single ? "invoke_staged_candidate_tool" : "select_best_staged_candidate_then_invoke",
+			target_tool: single ? stagedCandidates[0].tool_name : null,
+			target_provider_id: single ? stagedCandidates[0].provider_id : null,
+			candidate_tools: stagedCandidates,
+			argument_strategy: "Do not replay the original argument object unchanged. Build a new argument object from the selected candidate's argument_schema, mapping only semantically equivalent fields and supplying every required field.",
+			reuse_original_arguments_unchanged: false,
+			resolver_retry_required: false,
+			steps: single
+				? ["Read reason.candidate_tools[0].argument_schema.", "Map the original intent to the schema's actual field names and types.", "Issue a NEW tool call using reason.target_tool.", "Treat only that new provider result as evidence of execution or success."]
+				: ["Compare candidate descriptions and argument_schema values.", "Select the candidate that actually performs the requested operation; do not choose by name similarity alone.", "Build arguments from the selected schema rather than copying the original arguments.", "Issue a NEW tool call using the selected candidate's exact tool_name.", "Treat only the new provider result as evidence of execution or success."]
+		};
+	} else {
+		const base = {
+			code: resolutionStatus,
+			explanation: "The requested provider operation was not executed. The current catalog result does not contain an enabled, staged candidate schema, so retrying the original tool call unchanged would repeat the same failure.",
+			retry_decision: "do_not_retry_original_call",
+			retry_after_ms: Number.isFinite(Number(resolution.retry_after_ms)) ? Math.max(0, Number(resolution.retry_after_ms)) : null,
+			next_action: "inspect_resolution_status",
+			target_tool: null,
+			target_provider_id: null,
+			candidate_tools: candidateTools,
+			reuse_original_arguments_unchanged: false
+		};
+		if (resolutionStatus === "tool_disabled_by_user" || resolutionStatus === "name_mismatch_candidates_disabled") {
+			Object.assign(base, { explanation: "A possible tool exists but is disabled in user settings. Lite did not execute it and must not bypass the user's disablement by trying another alias.", retry_decision: "wait_for_user_enablement_or_choose_enabled_alternative", next_action: "ask_user_to_enable_tool_or_select_enabled_alternative" });
+		} else if (resolutionStatus === "not_found_cached" || resolutionStatus === "not_found_after_refresh") {
+			Object.assign(base, { explanation: "A completed provider scan did not find an exact name or a suitable candidate. This is a discovery result, not a provider execution. Do not repeat the same lookup before the negative-cache expiry unless the provider configuration or catalog has changed.", retry_decision: "retry_resolution_only_after_expiry_or_catalog_change", next_action: "retry_catalog_resolver_after_expiry_or_force_refresh", resolver_tool: (typeof MCP_CATALOG_RESOLVER_NAME === "string" ? MCP_CATALOG_RESOLVER_NAME : "koboldai_internal_mcp_catalog_resolve"), resolver_arguments: { query: String(requestedToolName || ""), tool_name: String(requestedToolName || ""), force_refresh: true } });
+		} else if (resolutionStatus === "discovery_recently_failed" || resolutionStatus === "discovery_failed" || resolutionStatus === "resolver_failed" || resolutionStatus === "catalog_resolution_failed") {
+			Object.assign(base, { explanation: "Provider discovery did not complete successfully. The requested tool has not been proven absent. Retry discovery after the reported cooldown or after repairing the provider connection; do not retry the original provider operation yet.", retry_decision: "retry_catalog_resolution_after_provider_recovery", next_action: "retry_catalog_resolver_with_forced_refresh_after_provider_recovery", resolver_tool: (typeof MCP_CATALOG_RESOLVER_NAME === "string" ? MCP_CATALOG_RESOLVER_NAME : "koboldai_internal_mcp_catalog_resolve"), resolver_arguments: { query: String(requestedToolName || ""), tool_name: String(requestedToolName || ""), force_refresh: true } });
+		} else if (resolutionStatus === "cache_miss_discovery_disabled") {
+			Object.assign(base, { explanation: "The tool is absent from the current cache, and automatic discovery is disabled. Repeating the same resolver call cannot discover it until the setting is enabled or the user refreshes the provider catalog.", retry_decision: "retry_only_after_discovery_enabled_or_manual_refresh", next_action: "enable_discovery_or_request_catalog_refresh" });
+		} else if (resolutionStatus === "no_providers" || resolutionStatus === "provider_hint_not_found") {
+			Object.assign(base, { explanation: "No configured provider matches the discovery scope. No provider tool call was made. Correct the provider configuration or remove an incorrect provider_hint before retrying resolution.", retry_decision: "retry_only_after_provider_scope_corrected", next_action: "correct_provider_configuration_or_provider_hint" });
+		} else {
+			Object.assign(base, { explanation: "Tool resolution did not produce a usable schema. Inspect the resolver error and provider diagnostics; retry discovery only after addressing the reported cause.", retry_decision: "conditional_retry_after_resolution_error_inspection", next_action: "inspect_provider_results_then_retry_resolver_if_warranted" });
+		}
+		reason = base;
+	}
+	return {
+		ok: false,
+		status: "requested_tool_not_executed",
+		executed: false,
+		operation_executed: false,
+		requested_tool_name: String(requestedToolName || ""),
+		execution: {
+			status: "not_executed",
+			provider_call_made: false,
+			provider_result_received: false,
+			reason_code: String(failureContext || "tool_route_missing")
+		},
+		reason,
+		resolution: {
+			ok: resolution.ok === true,
+			status: resolutionStatus,
+			refreshed: resolution.refreshed === true,
+			cache_persisted: resolution.cache_persisted !== false,
+			schema_staged: resolution.schema_staged === true,
+			exposed_tool_names: exposed,
+			matches,
+			provider_results: Array.isArray(resolution.provider_results) ? resolution.provider_results : [],
+			available_tool_name_sample: Array.isArray(resolution.available_tool_name_sample) ? resolution.available_tool_name_sample : [],
+			error: String(resolution.error || "")
+		},
+		retry_required: retryable,
+		// Backward-compatible summary field; reason.next_action is the authoritative
+		// detailed instruction for deciding what to retry and with which arguments.
+		next_action: retryable ? reason.next_action : "report_tool_unavailable_or_disabled",
+		instruction: retryable
+			? "CRITICAL: The requested provider operation was NOT executed. Use the structured reason object to decide the next step. If reason.retry_decision is retry_with_candidate_tool, invoke reason.target_tool with a NEW argument object constructed from its schema. If it is select_candidate_then_retry, select one candidate first. Do not call the original missing name again, do not blindly reuse its arguments, Do not claim success, and do not invent document_id, chunk_id, finding_id, or other result identifiers."
+			: "CRITICAL: The requested provider operation was NOT executed. Follow reason.retry_decision and reason.next_action. Do not repeat the original call unchanged. Do not claim success or invent document_id, chunk_id, finding_id, or other result identifiers."
 	};
 }
 
@@ -12593,7 +12991,7 @@ function MCPToolCatalogResolverToolDefinition() {
 		type: "function",
 		function: {
 			name: MCP_CATALOG_RESOLVER_NAME,
-			description: "Local KoboldAI Lite MCP catalog resolver. Use action=list for an inventory. For an unavailable tool name, it checks exact names and historical aliases, then ranks real provider-advertised alternatives using normalized name tokens, typo similarity, descriptions, and capability terms. For a capability request it can suggest relevant tools even when no exact name is supplied. Returned candidates include the real provider schema and are staged for the next generation; the model must adapt arguments to that schema. The resolver never invents aliases and never executes provider tools. If a known tool call has invalid arguments, Lite validates them against the cached JSON schema before execution and returns precise corrections. Missing schemas trigger bounded, read-only tools/list discovery across configured providers; the model does not need to infer internal provider IDs. Supply provider_hint only when deliberately restricting discovery. force_refresh=true bypasses lookup caches.",
+			description: "Local KoboldAI Lite MCP catalog resolver. Use action=list for an inventory. For an unavailable tool name, it checks exact names and historical aliases, then ranks real provider-advertised alternatives using normalized name tokens, typo similarity, descriptions, and capability terms. For a capability request it can suggest relevant tools even when no exact name is supplied. Returned candidates include the real provider schema and are staged for the next generation; the model must adapt arguments to that schema. The resolver never invents aliases and never executes provider tools. If a known tool call has invalid arguments, Lite validates them against the cached JSON schema before execution and returns precise corrections. Failure responses include a structured reason object: inspect reason.retry_decision, reason.next_action, reason.target_tool, reason.retry_after_ms, and reason.argument_strategy before retrying. Never repeat the original call unchanged unless reason explicitly says it is safe. Missing schemas trigger bounded, read-only tools/list discovery across configured providers; the model does not need to infer internal provider IDs. Supply provider_hint only when deliberately restricting discovery. force_refresh=true bypasses lookup caches.",
 			parameters: {
 				type: "object",
 				properties: {
@@ -12618,7 +13016,7 @@ function MCPSourceRetrieveToolDefinition() {
 		type: "function",
 		function: {
 			name: MCP_SOURCE_RETRIEVE_NAME,
-			description: "Retrieve a source by URL or research query using the currently configured MCP providers. For a URL, try direct retrieval first. If access is blocked, a CAPTCHA/browser challenge appears, the result is missing, or extraction is materially incomplete, discover alternative copies or representations through available search/research tools, retrieve a bounded number of candidates, and return provenance plus identity signals. This tool does not solve CAPTCHAs, bypass access controls, use hidden sessions, or assume that similar titles are identical documents. It uses actual cached provider tool schemas and only calls tools whose arguments can be safely constructed from their schemas.",
+			description: "Retrieve a source by URL or research query using the currently configured MCP providers. For a URL, try appropriate direct retrieval capabilities first. If access is blocked, a CAPTCHA/browser challenge appears, the result is missing, or extraction is materially incomplete, discover alternative sources using available search or research capabilities, then retrieve candidate documents using suitable fetch/read capabilities when available. Compare source identity using titles, authors, dates, identifiers, versions and content; do not treat search snippets as retrieved full text. Return provenance, identity signals, retrieval status and unresolved gaps. This tool does not solve CAPTCHAs or bypass access controls. It uses actual cached provider schemas and calls only schema-compatible tools.",
 			parameters: {
 				type: "object",
 				properties: {
@@ -12994,6 +13392,11 @@ async function MCPSourceRetrieve(args) {
 			}
 			try {
 				const response = await MCPSourceInvokeCandidate(candidate, argsForTool);
+				const responseStatus = MCPSourceClassifyOutcome(response.text, "");
+				if (responseStatus === "captcha_or_browser_challenge") {
+					searchReports.push({ query: searchQuery, status: "challenge_content_returned_by_search_tool", tool: response.tool_name, provider_id: response.provider_id, candidate_url_count: 0, note: "Challenge content is an access/retrieval failure, not a relevant document. No URLs were extracted from the challenge page." });
+					continue;
+				}
 				const urls = MCPSourceExtractUrls(response.text, originalUrl);
 				for (const value of urls) if (!candidateUrls.includes(value)) candidateUrls.push(value);
 				searchReports.push({ query: searchQuery, status: "searched", tool: response.tool_name, provider_id: response.provider_id, candidate_url_count: urls.length, search_excerpt: response.text.slice(0, 1200) });
@@ -13062,6 +13465,10 @@ async function MCPSourceRetrieve(args) {
 		original_source: direct,
 		search_queries: queries,
 		search_reports: searchReports,
+		search_discovery_policy: {
+			search_tools_used: searchTools.map(item => ({ name: item.alias, provider_id: item.provider_id })),
+			captcha_pages_excluded_from_candidate_extraction: true
+		},
 		candidate_urls_discovered: rankedCandidateUrls.slice(0, maxCandidates * 3),
 		alternative_sources: alternatives,
 		retrieval_attempts: attempts,
@@ -13407,7 +13814,25 @@ function MCPToolCatalogStatus() {
 			callresptxt += get_instructendplaceholder();
 		}
 		gametext_arr.push(callresptxt);
-		void context_management_record_task_event("tool_result", callresp).catch(error => console.error("[ACM] Tool-result capture failed:", error));
+		let executionMetadata = { execution_status: "provider_result_or_tool_response" };
+		try {
+			const parsedToolContent = typeof callresp.content === "string" ? JSON.parse(callresp.content) : callresp.content;
+			if (parsedToolContent && parsedToolContent.executed === false) {
+				executionMetadata = {
+					execution_status: "not_executed",
+					tool_name: callresp.name || "",
+					result_status: parsedToolContent.status || "not_executed",
+					retry_required: parsedToolContent.retry_required === true
+				};
+			} else if (parsedToolContent && parsedToolContent.target_tool_execution && parsedToolContent.target_tool_execution.executed === false) {
+				executionMetadata = {
+					execution_status: "resolver_only_target_not_executed",
+					tool_name: callresp.name || "",
+					requested_target: parsedToolContent.target_tool_execution.requested_tool_name || ""
+				};
+			}
+		} catch (_) { /* Preserve the raw tool result when it is not JSON. */ }
+		void context_management_record_task_event("tool_result", callresp, executionMetadata).catch(error => console.error("[ACM] Tool-result capture failed:", error));
 
 		if(toolcall_obj.tool_calls.length > 1)
 		{
@@ -13469,6 +13894,13 @@ function MCPToolCatalogStatus() {
 		if (callname === MCP_CATALOG_RESOLVER_NAME) {
 			pending_response_id = "toolcall-catalog-" + (Date.now()).toString(36);
 			MCPToolCatalogResolveNeededTool(callargs).then(result => {
+				const requestedTargetName = String(callargs.tool_name || callargs.query || callargs.capability || "").trim();
+				result = {
+					...result,
+					resolver_execution: { executed: true, operation: "mcp_catalog_resolution" },
+					target_tool_execution: { executed: false, status: "not_invoked", requested_tool_name: requestedTargetName || null },
+					instruction: String(result.instruction || "") + " IMPORTANT: The catalog resolver itself executed successfully, but it did NOT execute the requested provider tool. Do not claim the target operation succeeded until a separate provider call returns its actual result."
+				};
 				if (result && result.direct_display === true && typeof result.display_text === "string") {
 					callresp.content = JSON.stringify({ ok: result.ok, status: result.status, refreshed: result.refreshed, refresh_attempted: result.refresh_attempted === true, discovery_attempted: result.discovery_attempted === true, discovery_performed: result.discovery_performed === true, cache_persisted: result.cache_persisted, provider_results: (result.provider_results || []).map(item => ({ provider_id: item.provider_id, server_identity: item.server_identity, status: item.status, tool_count: item.tool_count, mcp_tools_list_attempted: item.mcp_tools_list_attempted === true })), provider_count: result.inventory.provider_count, tool_count: result.inventory.tool_count, disabled_tool_count: result.inventory.disabled_tool_count });
 					MCPToolCallFinishDirect(toolcall_obj, callresp, result.display_text);
@@ -13484,20 +13916,34 @@ function MCPToolCatalogStatus() {
 		}
 
 		const route = MCPToolCatalogGetToolRoute(callname);
-		if (!route || !MCPToolIsAllowed(callname)) {
-			// A generated tool name absent from the cache may indicate a missing
-			// provider definition. Refresh only for this explicit missing-tool need.
+		if (route && !MCPToolIsAllowed(callname)) {
+			// A configured-but-disabled tool is not a discovery miss. Do not suggest
+			// an alternate alias that could bypass the user's explicit disablement.
+			callresp.content = JSON.stringify({
+				ok: false,
+				status: "tool_disabled_by_user",
+				executed: false,
+				operation_executed: false,
+				requested_tool_name: callname,
+				execution: { status: "not_executed", provider_call_made: false, reason: "disabled_in_user_settings" },
+				instruction: "The requested provider operation was not executed because this tool is disabled in user settings. Do not claim success or try another alias for the same disabled operation. Ask the user to enable it if necessary."
+			});
+			MCPToolCallFinishCurrent(toolcall_obj, callresp);
+			return;
+		}
+		if (!route) {
+			// A generated tool name absent from the active route table may indicate
+			// a stale alias or an unexposed provider definition. Resolve the schema,
+			// but return an explicit NOT-EXECUTED envelope for the original call.
 			pending_response_id = "toolcall-catalog-miss-" + (Date.now()).toString(36);
 			MCPToolCatalogResolveNeededTool({ query: callname, tool_name: callname }).then(result => {
-				callresp.content = JSON.stringify({
-					...result,
-					message: result.matches && result.matches.length
-						? "The requested tool schema is now in the catalog and will be exposed on the next generation. This function call was not executed; issue a new call using the returned alias."
-						: "The requested tool is not available. No call was executed."
-				});
+				callresp.content = JSON.stringify(MCPToolCatalogBuildNotExecutedResponse(callname, result, "tool_route_missing_or_stale_alias"));
 				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			}).catch(error => {
-				callresp.content = JSON.stringify({ ok: false, error: error.message || String(error), executed: false });
+				callresp.content = JSON.stringify(MCPToolCatalogBuildNotExecutedResponse(callname, {
+					ok: false, status: "resolver_failed", matches: [], exposed_tool_names: [], schema_staged: false,
+					provider_results: [], error: error && error.message ? error.message : String(error)
+				}, "catalog_resolution_failed"));
 				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			});
 			return;
@@ -13598,22 +14044,24 @@ function MCPToolCatalogStatus() {
 						let cachePersisted = true;
 						try { await MCPToolCatalogSaveCatalog(next); }
 						catch (persistError) { cachePersisted = false; console.error("[MCP Catalog] Refreshed provider schema is session-only because IndexedDB persistence failed:", persistError); }
-						callresp.content = JSON.stringify({ error: "The provider rejected the cached tool name. Its catalog was refreshed. The operation was not replayed; use the updated tool definition on the next generation.", catalog_refreshed: true, cache_persisted: cachePersisted, executed: false });
+						callresp.content = JSON.stringify({ ok: false, status: "provider_tool_name_rejected", error: "The provider rejected the cached tool name. Its catalog was refreshed; no operation was replayed.", catalog_refreshed: true, cache_persisted: cachePersisted, executed: false, execution: { status: "not_executed", provider_call_made: true, provider_result_received: true }, reason: { code: "provider_tool_name_no_longer_registered", explanation: "The provider explicitly rejected the cached function name. The refresh completed, so the old route is stale.", retry_decision: "resolve_current_tool_name_then_retry_once", retry_after_ms: 0, next_action: "call_catalog_resolver_then_invoke_current_candidate", resolver_tool: (typeof MCP_CATALOG_RESOLVER_NAME === "string" ? MCP_CATALOG_RESOLVER_NAME : "koboldai_internal_mcp_catalog_resolve"), resolver_arguments: { query: callname, tool_name: callname, force_refresh: true }, target_tool: null, reuse_original_arguments_unchanged: false } });
 					} else {
-						callresp.content = JSON.stringify({ error: "The provider rejected the cached tool name and refresh failed. The operation was not replayed.", catalog_refreshed: false, executed: false, refresh_error: refreshed && refreshed.error || "unknown" });
+						callresp.content = JSON.stringify({ ok: false, status: "provider_tool_name_refresh_failed", error: "The provider rejected the cached tool name and catalog refresh failed. The requested operation was not replayed.", catalog_refreshed: false, executed: false, refresh_error: refreshed && refreshed.error || "unknown", execution: { status: "not_executed", provider_call_made: true, provider_result_received: true }, reason: { code: "stale_tool_route_and_refresh_failed", explanation: "The provider rejected the old route, but Lite could not obtain a current schema. Repeating the old call would fail again.", retry_decision: "retry_catalog_refresh_after_provider_recovery", retry_after_ms: null, next_action: "repair_provider_or_wait_then_force_refresh", target_tool: null, reuse_original_arguments_unchanged: false } });
 					}
 				} else if (MCPToolCatalogIsUnknownToolError(message)) {
-					callresp.content = JSON.stringify({ error: "The provider rejected the cached tool name. Automatic schema refresh is disabled in MCP catalog settings. The operation was not replayed.", catalog_refreshed: false, executed: false });
+					callresp.content = JSON.stringify({ ok: false, status: "provider_tool_name_refresh_disabled", error: "The provider rejected the cached tool name. Automatic schema refresh is disabled. The operation was not replayed.", catalog_refreshed: false, executed: false, execution: { status: "not_executed", provider_call_made: true, provider_result_received: true }, reason: { code: "stale_tool_route_refresh_disabled", explanation: "The provider confirms that this function name is no longer valid, but Lite is configured not to refresh automatically.", retry_decision: "retry_only_after_manual_or_enabled_refresh", retry_after_ms: null, next_action: "refresh_provider_catalog_then_resolve_current_tool_name", target_tool: null, reuse_original_arguments_unchanged: false } });
 				} else if (MCPToolCatalogClassifyProviderError(message) === "provider_argument_validation") {
 					callresp.content = JSON.stringify({
 						ok: false, status: "provider_argument_rejected", error_class: "provider_argument_validation",
-						error: "The provider rejected the arguments. The operation was not replayed; compare the supplied arguments with the actual provider schema.",
-						details: message, tool_name: callname, argument_schema: MCPToolCatalogGetToolInputSchema(route.tool), executed: false
+						error: "The provider rejected the arguments. The operation was not replayed.",
+						details: message, tool_name: callname, argument_schema: MCPToolCatalogGetToolInputSchema(route.tool), executed: false,
+						execution: { status: "not_executed", provider_call_made: true, provider_result_received: true },
+						reason: { code: "provider_rejected_argument_schema", explanation: "The provider returned an explicit argument-validation rejection. The function name remains valid; the argument object does not satisfy the provider's current contract.", retry_decision: "retry_same_tool_with_corrected_arguments", retry_after_ms: 0, next_action: "invoke_same_tool_with_corrected_arguments", target_tool: callname, argument_strategy: "Correct the provider-reported fields using argument_schema. Preserve valid values; do not repeat catalog discovery or change the tool name unless the refreshed schema says it changed.", reuse_original_arguments_unchanged: false, details: message }
 					});
 				} else if (MCPToolCatalogClassifyProviderError(message) === "provider_unavailable") {
-					callresp.content = JSON.stringify({ error: "The MCP provider is unavailable or the connection failed. The operation was not replayed automatically.", error_class: "provider_unavailable", details: message, tool_name: callname, retryable: true, executed: false });
+					callresp.content = JSON.stringify({ ok: false, status: "provider_unavailable", error: "The MCP provider is unavailable or the connection failed. Lite did not automatically replay the operation.", error_class: "provider_unavailable", details: message, tool_name: callname, retryable: true, executed: null, execution: { status: "unknown", provider_call_made: "attempted", provider_result_received: false, side_effect_status: "unknown" }, reason: { code: "provider_connection_or_transport_failure", explanation: "The request may have failed before reaching the provider, or the provider may have completed it while the response was lost. The execution outcome is therefore unknown; blindly retrying a non-idempotent write could duplicate a side effect.", retry_decision: "conditional_retry_after_status_or_idempotency_check", retry_after_ms: null, next_action: "check_provider_or_operation_status_before_retry", target_tool: callname, retry_conditions: ["For read-only or explicitly idempotent operations, retry the same tool with the same arguments after the provider is healthy.", "For writes or other side-effecting operations, first query operation state or use the same provider-supported idempotency key.", "Do not create a new identifier or change arguments merely to force a retry."], reuse_original_arguments_unchanged: "only_after_confirming_safe_or_idempotent" } });
 				} else {
-					callresp.content = JSON.stringify({ error: "Tool call failed", error_class: "provider_execution_error", details: message, executed: false });
+					callresp.content = JSON.stringify({ ok: false, status: "provider_execution_error", error: "The provider call returned an execution error. Lite did not automatically replay it.", error_class: "provider_execution_error", details: message, executed: null, execution: { status: "unknown", provider_call_made: "attempted", provider_result_received: false, side_effect_status: "unknown" }, reason: { code: "provider_execution_outcome_uncertain", explanation: "The provider error does not establish whether a side effect occurred. Inspect the returned error and provider-side operation state before deciding to retry.", retry_decision: "do_not_retry_until_error_and_side_effect_status_checked", retry_after_ms: null, next_action: "inspect_error_and_check_operation_status", target_tool: callname, retry_conditions: ["Retry only if the provider confirms the operation did not execute, or the operation is idempotent and safe to repeat."], reuse_original_arguments_unchanged: "only_after_confirming_safe_or_idempotent" } });
 				}
 				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			});
@@ -22914,7 +23362,14 @@ function MCPToolCatalogStatus() {
 		}
 		localsettings.stream_write_retries = streamWriteRetries;
 		if (context_management_backend_available()) {
-			context_management_sync_config().catch(error => console.warn("Context-management settings were not synchronized:", error));
+			context_management_sync_config().then(() => {
+				if (localsettings.context_management_enabled) {
+					context_management_schedule_status_poll(1000);
+					void context_management_poll(false);
+				} else {
+					context_management_stop_status_poll();
+				}
+			}).catch(error => console.warn("Context-management settings were not synchronized:", error));
 		}
 		const catalogMaxTools = parseInt(document.getElementById("mcp_tool_catalog_max_exposed_tools").value, 10);
 		const catalogMaxSchemaChars = parseInt(document.getElementById("mcp_tool_catalog_max_schema_chars").value, 10);
@@ -29898,6 +30353,12 @@ function MCPToolCatalogStatus() {
 	}
 	function update_context_usage()
 	{
+		// Poll backend context state independently of the optional perf endpoint.
+		// A failed /api/extra/perf request must never suppress automatic compaction.
+		if (localsettings && localsettings.context_management_enabled) {
+			void context_management_poll(false);
+			context_management_schedule_status_poll();
+		}
 		if(custom_oai_key!="")
 		{
 			let usage = last_response_obj && last_response_obj.usage;
@@ -29934,7 +30395,6 @@ function MCPToolCatalogStatus() {
 				let tip = `Prompt ${resp.last_input_count} + generated ${resp.last_token_count} tokens (reported by the server for the last request). The oldest text is trimmed once this reaches the context size.`;
 				render_usage(used, tip, maxctx);
 				if (context_management_turn_continuation && !context_management_has_tool_calls(last_response_obj)) context_management_turn_continuation = false;
-				context_management_poll(false);
 			}
 		}).catch((error) => {
 			console.log("Context usage error: " + error);
