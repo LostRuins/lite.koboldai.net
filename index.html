@@ -8406,6 +8406,12 @@ async function context_management_apply_rollover(meta, checkpointState) {
 	context_management_session_id = newSessionId;
 	try { sessionStorage.setItem("koboldcpp_context_session_id", newSessionId); } catch (e) {}
 
+	// Snapshot the MCP tool catalog independently of chat state before the new-session reset.
+	// The schemas are needed by the application-controlled continuation, not by the transcript.
+	let mcpCatalogRolloverSnapshot = null;
+	try { mcpCatalogRolloverSnapshot = await MCPToolCatalogCaptureRolloverSnapshot(newSessionId); }
+	catch (catalogError) { console.error("[MCP Catalog] Could not snapshot schemas before compaction rollover:", catalogError); }
+
 	// This is intentionally the first destructive operation, after both local
 	// archive and compacted state have been read back and hash-verified.
 	restart_new_game(false, false);
@@ -8437,6 +8443,9 @@ async function context_management_apply_rollover(meta, checkpointState) {
 		}
 	}
 	if (resumePrompt) {
+		if (MCPToolCatalogCanResolveCatalog()) {
+			resumePrompt += "\n\nTool invocation requirements for this continuation: use only exact function names and argument schemas actually exposed to the current generation. Do not invent tool names or print pseudo tool calls as ordinary prose. If a required capability is not exposed or its name is uncertain, invoke the local MCP catalog resolver (koboldai_internal_mcp_catalog_resolve) to discover the currently registered name and schema, then make a separate call using that schema. Follow any structured reason.retry_decision and reason.next_action returned by Lite. For Gemma native tool-call markup, use the exact form <|tool_call>call:ToolName{...}<tool_call|>; do not insert whitespace between call: and ToolName and do not escape or alter the closing marker.";
+		}
 		await context_management_store_verified(context_management_resume_prompt_key_prefix + newSessionId, resumePrompt);
 	}
 
@@ -8461,10 +8470,17 @@ async function context_management_apply_rollover(meta, checkpointState) {
 		const resumeKey = context_management_resume_prompt_key_prefix + newSessionId;
 		setTimeout(async () => {
 			try {
+				// Tool schemas are application state, not conversation state. Restore them
+				// before consuming the one-shot continuation prompt.
+				const catalogReady = await MCPToolCatalogRestoreForContinuation(newSessionId);
+				if (!catalogReady.ok) {
+					console.error("[ACM] Continuation paused because the MCP catalog could not be restored:", catalogReady);
+					msgbox("Compaction succeeded, but the MCP tool catalog is empty or unavailable. The autonomous continuation remains safely queued and was not submitted without its tools. Open Settings → Persistent MCP Tool Catalog, use Connect / Refresh All, then reload Lite to resume. Details: " + String(catalogReady.error || "No tools were returned."), "MCP Catalog Recovery Required");
+					return;
+				}
 				const savedPrompt = await indexeddb_load(resumeKey, null);
 				if (typeof savedPrompt === "string" && savedPrompt) {
-					// Mark at-most-once dispatch before submitting to avoid duplicate
-					// work after a browser crash between send and local acknowledgement.
+					// Mark at-most-once dispatch only after the catalog is available.
 					await indexeddb_save(resumeKey, "", true);
 					context_management_internal_resume_dispatch = true;
 					try { submit_generation(savedPrompt); }
@@ -8472,7 +8488,7 @@ async function context_management_apply_rollover(meta, checkpointState) {
 				}
 			} catch (error) {
 				console.error("Automatic resume could not be submitted. The compacted state remains in Memory.", error);
-				msgbox("The conversation was compacted successfully, but automatic continuation could not be submitted. Your work remains in Memory.", "Context Maintenance");
+				msgbox("The conversation was compacted successfully, but automatic continuation could not be submitted. Your work remains in Memory and the continuation request has been retained.", "Context Maintenance");
 			}
 		}, 500);
 	} else if (!receiptAppended) {
@@ -9030,6 +9046,12 @@ async function context_management_startup_recovery() {
 			if (!context_management_pending_user_request && context_management_active_task_id) {
 				const activeTask = restoredLedger.tasks.find(task => task && task.task_id === context_management_active_task_id);
 				context_management_pending_user_request = context_management_get_task_request(activeTask);
+			}
+			const catalogReady = await MCPToolCatalogRestoreForContinuation(sid);
+			if (!catalogReady.ok) {
+				console.error("[ACM] Startup continuation paused because the MCP catalog could not be restored:", catalogReady);
+				msgbox("A saved autonomous continuation was found, but the MCP catalog is empty or unavailable. The continuation remains queued. Refresh the Persistent MCP Tool Catalog and reload Lite. Details: " + String(catalogReady.error || "No tools were returned."), "MCP Catalog Recovery Required");
+				return;
 			}
 			await indexeddb_save(resumeKey, "", true);
 			setTimeout(() => {
@@ -11618,7 +11640,9 @@ const MCP_CATALOG_STORAGE_KEY = "mcp_tool_catalog";
 const MCP_CATALOG_LEGACY_STORAGE_KEY = "mcp_tool_catalog_v8";
 const MCP_CATALOG_SCHEMA_FORMAT = 1;
 const MCP_CATALOG_RESOLVER_NAME = "koboldai_internal_mcp_catalog_resolve";
-const MCP_SOURCE_RETRIEVE_NAME = "koboldai_internal_source_retrieve";
+const MCP_BACKEND_DISCOVERY_TOOL_NAME = "koboldcpp_tool_discover"; // Reserved by KoboldCpp; always exposed when its route is available.
+const MCP_SOURCE_RETRIEVE_NAME = "koboldai_internal_web_research";
+const MCP_SOURCE_RETRIEVE_LEGACY_NAME = "koboldai_internal_source_retrieve"; // Backward-compatible execution alias; primary model-facing name is web_research.
 // Keep schemas out of prompt payloads when a provider catalog is unusually
 // large. Small catalogs remain fully exposed; large catalogs are relevance-
 // filtered against the current prompt, with the local resolver always present.
@@ -11678,7 +11702,7 @@ function MCPToolCatalogClearResolverLookupCaches(clearMissing, clearFailed) {
 		if (clearMissing) catalog.missing_lookups = {};
 		if (clearFailed) catalog.failed_lookups = {};
 		mcp_tool_catalog_data = catalog;
-		await MCPToolCatalogSaveCatalog(localsettings.cached_mcp_tools || {}, { force: true });
+		await MCPToolCatalogSaveCatalog(MCPToolCatalogCurrentProviders() || {}, { force: true });
 		return true;
 	}).catch(error => {
 		console.warn("[MCP Catalog] Could not clear lookup cooldown state after settings change:", error);
@@ -11798,10 +11822,25 @@ function MCPToolCatalogSignature(providers) {
 }
 
 function MCPToolCatalogCurrentProviders() {
-	if (typeof localsettings !== "undefined" && localsettings.cached_mcp_tools && Object.keys(localsettings.cached_mcp_tools).length) {
-		return localsettings.cached_mcp_tools;
+	const settingsProviders = (typeof localsettings !== "undefined" && localsettings.cached_mcp_tools && typeof localsettings.cached_mcp_tools === "object") ? localsettings.cached_mcp_tools : {};
+	const pendingProviders = (typeof pending_cached_mcp_tools !== "undefined" && pending_cached_mcp_tools && typeof pending_cached_mcp_tools === "object") ? pending_cached_mcp_tools : {};
+	// Keep the union of both mirrors. If one mirror was cleared during session
+	// rollover or settings hydration, do not let its empty provider entry hide
+	// the schemas retained in the other mirror. For a shared provider, use the
+	// entry with more schemas; on equal counts prefer pending (the current UI).
+	const merged = {};
+	for (const url of new Set([...Object.keys(settingsProviders), ...Object.keys(pendingProviders)])) {
+		const current = settingsProviders[url];
+		const pending = pendingProviders[url];
+		if (current && pending) {
+			const currentCount = current && Array.isArray(current.tools) ? current.tools.length : 0;
+			const pendingCount = pending && Array.isArray(pending.tools) ? pending.tools.length : 0;
+			merged[url] = pendingCount >= currentCount ? pending : current;
+		} else {
+			merged[url] = pending || current;
+		}
 	}
-	return pending_cached_mcp_tools || {};
+	return merged;
 }
 
 function MCPToolCatalogSaveCatalog(providers, options) {
@@ -11966,6 +12005,7 @@ async function MCPToolCatalogHydrateFromIndexedDB() {
 		try {
 			const catalog = await MCPToolCatalogLoadCatalog();
 			const configured = (typeof parseMcpUrls === "function") ? parseMcpUrls() : {};
+			const hasConfiguredProviders = Object.keys(configured || {}).length > 0;
 			const previous = MCPToolCatalogCurrentProviders();
 			const merged = {};
 			for (const [url, config] of Object.entries(configured || {})) {
@@ -12001,9 +12041,15 @@ async function MCPToolCatalogHydrateFromIndexedDB() {
 			if (typeof Render_MCP_Tools === "function") Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools);
 			MCPToolCatalogRenderSettingsStatus();
 			// Migrate a settings-only legacy catalog into the independent IDB store.
-			// A failed mirror write is recorded, but in-memory/settings cache remains usable.
-			try { await MCPToolCatalogSaveCatalog(merged); }
-			catch (error) { console.warn("[MCP Catalog] Using restored settings cache; separate IDB mirror is unavailable:", error); }
+			// An empty provider view can occur transiently before the Settings dialog
+			// has loaded its persisted URLs. Never replace a non-empty durable catalog
+			// with that empty view; Clear_MCP_Tools is the explicit destructive action.
+			if (hasConfiguredProviders) {
+				try { await MCPToolCatalogSaveCatalog(merged); }
+				catch (error) { console.warn("[MCP Catalog] Using restored settings cache; separate IDB mirror is unavailable:", error); }
+			} else if (catalog.providers && Object.keys(catalog.providers).length) {
+				console.warn("[MCP Catalog] No configured providers were available during hydration; preserved the durable catalog.");
+			}
 			console.log("[MCP Catalog] Restored cached tool definitions without rediscovery.");
 			return merged;
 		} catch (error) {
@@ -12016,6 +12062,208 @@ async function MCPToolCatalogHydrateFromIndexedDB() {
 		}
 	})();
 	return mcp_tool_catalog_hydrate_promise;
+}
+
+const MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX = "mcp_tool_catalog_rollover_snapshot_";
+
+function MCPToolCatalogCountTools(providers) {
+	return Object.values(providers || {}).reduce((sum, entry) => sum + (entry && Array.isArray(entry.tools) ? entry.tools.length : 0), 0);
+}
+
+function MCPToolCatalogBuildConfiguredView(savedProviders, disabledNames) {
+	const configured = (typeof parseMcpUrls === "function") ? (parseMcpUrls() || {}) : {};
+	const previous = MCPToolCatalogCurrentProviders();
+	const view = {};
+	for (const [url, config] of Object.entries(configured)) {
+		const providerId = MCPToolCatalogProviderId(url);
+		const identity = MCPToolCatalogProviderIdentity(url);
+		const saved = savedProviders && savedProviders[providerId];
+		const old = previous && previous[url];
+		if (saved && saved.server_identity === identity && Array.isArray(saved.tools)) {
+			view[url] = {
+				apikey: config && config.apikey || null,
+				tools: saved.tools.map(MCPToolCatalogSanitizeToolForCatalog).filter(Boolean),
+				discovery_status: String(saved.discovery_status || "complete"),
+				last_discovered_at: Number(saved.last_discovered_at || 0),
+				last_error: String(saved.last_error || "")
+			};
+		} else if (old && Array.isArray(old.tools) && old.tools.length) {
+			view[url] = {
+				apikey: config && config.apikey || null,
+				tools: old.tools.map(MCPToolCatalogSanitizeToolForCatalog).filter(Boolean),
+				discovery_status: String(old.discovery_status || "legacy_cached"),
+				last_discovered_at: Number(old.last_discovered_at || 0),
+				last_error: String(old.last_error || "")
+			};
+		} else {
+			view[url] = { apikey: config && config.apikey || null, tools: [], discovery_status: "unscanned", last_discovered_at: 0, last_error: "" };
+		}
+	}
+	if (Object.prototype.hasOwnProperty.call(configured, "custom_tools") && localsettings.custom_tools_AI_enabled) {
+		const customtools = customtools_sanitize_list(localsettings.custom_tools);
+		view.custom_tools = {
+			apikey: null,
+			tools: customtools.map(item => ({ type: "function", function: filter_obj_by_keys(item, ["name", "description", "parameters"]), _mcp: { original_name: item.name, provider_id: MCPToolCatalogProviderId("custom_tools"), server_identity: "custom_tools" } })),
+			discovery_status: "complete", last_discovered_at: Date.now(), last_error: ""
+		};
+	}
+	const previousDisabled = Array.isArray(disabledNames) ? disabledNames : (localsettings.disabled_mcp_tools || []);
+	const rebuiltDisabled = MCPToolCatalogRebuildToolAliases(view, previous, previousDisabled);
+	return { providers: view, disabled: rebuiltDisabled };
+}
+
+async function MCPToolCatalogCaptureRolloverSnapshot(sessionId) {
+	if (!MCPToolCatalogEnabled()) return { saved: false, tool_count: 0, reason: "catalog_disabled" };
+	try { await MCPToolCatalogHydrateFromIndexedDB(); } catch (error) {
+		console.warn("[MCP Catalog] Initial hydration before compaction snapshot failed; attempting direct persistent read:", error);
+	}
+	let providers = MCPToolCatalogClone(MCPToolCatalogCurrentProviders() || {});
+	let disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools.slice() : [];
+	let toolCount = MCPToolCatalogCountTools(providers);
+	let source = toolCount ? "runtime_cache" : "empty_runtime_cache";
+
+	// Read the independent IndexedDB record directly, bypassing the one-time
+	// in-memory loaded/hydrated flags. Session rollover must not trust a stale
+	// in-memory cache state when the durable catalog may still contain schemas.
+	try {
+		await mcp_tool_catalog_write.catch(() => undefined);
+		let raw = await indexeddb_load(MCP_CATALOG_STORAGE_KEY, null);
+		if (!(typeof raw === "string" && raw)) raw = await indexeddb_load(MCP_CATALOG_LEGACY_STORAGE_KEY, null);
+		if (typeof raw === "string" && raw) {
+			const parsed = JSON.parse(raw);
+			if (parsed && parsed.schema_version === MCP_CATALOG_SCHEMA_FORMAT && parsed.providers && typeof parsed.providers === "object") {
+				const durableView = MCPToolCatalogBuildConfiguredView(parsed.providers, disabled);
+				const durableCount = MCPToolCatalogCountTools(durableView.providers);
+				if (durableCount > toolCount) {
+					providers = durableView.providers;
+					disabled = durableView.disabled;
+					toolCount = durableCount;
+					source = "persistent_indexeddb";
+				}
+			}
+		}
+	} catch (error) {
+		console.warn("[MCP Catalog] Could not read durable catalog during compaction snapshot:", error);
+	}
+
+	const snapshot = {
+		schema_version: 1,
+		session_id: String(sessionId || ""),
+		created_at: new Date().toISOString(),
+		source,
+		tool_count: toolCount,
+		providers: {},
+		disabled_tool_names: disabled
+	};
+	for (const [url, entry] of Object.entries(providers)) {
+		snapshot.providers[url] = {
+			tools: Array.isArray(entry.tools) ? entry.tools.map(MCPToolCatalogSanitizeToolForCatalog).filter(Boolean) : [],
+			discovery_status: String(entry.discovery_status || "unscanned"),
+			last_discovered_at: Number(entry.last_discovered_at || 0),
+			last_error: String(entry.last_error || "")
+		};
+	}
+	const key = MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX + String(sessionId || "current");
+	const serialized = JSON.stringify(snapshot);
+	await indexeddb_save(key, serialized, true);
+	const readback = await indexeddb_load(key, null);
+	if (readback !== serialized) throw new Error("MCP catalog rollover snapshot failed IndexedDB read-back verification.");
+	if (toolCount > 0) {
+		// Refresh the canonical persistent catalog from the proven non-empty view.
+		pending_cached_mcp_tools = MCPToolCatalogClone(providers);
+		localsettings.cached_mcp_tools = MCPToolCatalogClone(providers);
+		pending_disabled_mcp_tools = disabled.slice();
+		localsettings.disabled_mcp_tools = disabled.slice();
+		await MCPToolCatalogSaveCatalog(providers, { force: true });
+	}
+	console.info("[MCP Catalog] Compaction rollover snapshot verified:", { session_id: sessionId, tool_count: toolCount, providers: Object.keys(providers).length, source, snapshot_key: key });
+	return { saved: true, tool_count: toolCount, source, key };
+}
+
+async function MCPToolCatalogRestoreForContinuation(sessionId) {
+	if (!MCPToolCatalogEnabled() || !localsettings.enable_tool_use || !MCPToolCatalogHasConfiguredProviders()) {
+		return { ok: true, skipped: true, tool_count: MCPToolCatalogCountTools(MCPToolCatalogCurrentProviders()) };
+	}
+	const key = MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX + String(sessionId || "current");
+	let restoredFrom = "none";
+	let snapshot = null;
+	try {
+		const raw = await indexeddb_load(key, null);
+		if (typeof raw === "string" && raw) {
+			snapshot = JSON.parse(raw);
+			if (!snapshot || snapshot.schema_version !== 1 || !snapshot.providers || typeof snapshot.providers !== "object") snapshot = null;
+		}
+	} catch (error) {
+		console.warn("[MCP Catalog] Rollover snapshot could not be read:", error);
+	}
+
+	if (snapshot) {
+		const rebuilt = {};
+		const configured = (typeof parseMcpUrls === "function") ? (parseMcpUrls() || {}) : {};
+		for (const [url, config] of Object.entries(configured)) {
+			const saved = snapshot.providers[url];
+			if (saved && Array.isArray(saved.tools)) {
+				rebuilt[url] = {
+					apikey: config && config.apikey || null,
+					tools: saved.tools.map(MCPToolCatalogSanitizeToolForCatalog).filter(Boolean),
+					discovery_status: String(saved.discovery_status || "complete"),
+					last_discovered_at: Number(saved.last_discovered_at || 0),
+					last_error: String(saved.last_error || "")
+				};
+			}
+		}
+		const disabled = Array.isArray(snapshot.disabled_tool_names) ? snapshot.disabled_tool_names : [];
+		const aliases = MCPToolCatalogRebuildToolAliases(rebuilt, MCPToolCatalogCurrentProviders(), disabled);
+		const count = MCPToolCatalogCountTools(rebuilt);
+		if (count > 0) {
+			pending_cached_mcp_tools = MCPToolCatalogClone(rebuilt);
+			localsettings.cached_mcp_tools = MCPToolCatalogClone(rebuilt);
+			pending_disabled_mcp_tools = aliases.slice();
+			localsettings.disabled_mcp_tools = aliases.slice();
+			mcp_tool_catalog_hydrated = true;
+			mcp_tool_catalog_loaded = true;
+			mcp_tool_catalog_data = mcp_tool_catalog_data || { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, providers: {}, missing_lookups: {}, failed_lookups: {} };
+			await MCPToolCatalogSaveCatalog(rebuilt, { force: true });
+			if (typeof Render_MCP_Tools === "function") Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools);
+			MCPToolCatalogRenderSettingsStatus();
+			restoredFrom = "rollover_snapshot";
+			console.info("[MCP Catalog] Restored tool schemas before autonomous continuation:", { tool_count: count, providers: Object.keys(rebuilt).length, source: restoredFrom });
+			return { ok: true, tool_count: count, providers: Object.keys(rebuilt).length, source: restoredFrom };
+		}
+	}
+
+	// No usable session snapshot: bypass memoized hydration flags and re-read the
+	// independent persistent catalog. The normal one-time hydration short-circuits
+	// after startup and therefore cannot recover a cache cleared later in-session.
+	try {
+		if (mcp_tool_catalog_hydrate_promise) await mcp_tool_catalog_hydrate_promise.catch(() => undefined);
+		mcp_tool_catalog_hydrated = false;
+		mcp_tool_catalog_loaded = false;
+		mcp_tool_catalog_load_promise = null;
+		mcp_tool_catalog_hydrate_promise = null;
+		await MCPToolCatalogHydrateFromIndexedDB();
+	} catch (error) {
+		console.warn("[MCP Catalog] Forced persistent rehydration failed:", error);
+	}
+	let toolCount = MCPToolCatalogCountTools(MCPToolCatalogCurrentProviders());
+	if (toolCount > 0) {
+		console.info("[MCP Catalog] Restored tools from persistent catalog before continuation:", { tool_count: toolCount });
+		return { ok: true, tool_count: toolCount, providers: Object.keys(MCPToolCatalogCurrentProviders()).length, source: "persistent_indexeddb" };
+	}
+
+	// If both runtime and durable caches are empty, do a single read-only tools/list
+	// refresh before resuming. This is generic across every configured MCP server.
+	try {
+		const refreshed = await Fetch_MCP_Tools();
+		toolCount = MCPToolCatalogCountTools(MCPToolCatalogCurrentProviders() || {});
+		if (toolCount > 0 && refreshed && refreshed.complete > 0) {
+			console.info("[MCP Catalog] Rebuilt an empty cache from configured providers before continuation:", { tool_count: toolCount, providers: refreshed.providers });
+			return { ok: true, tool_count: toolCount, providers: refreshed.providers, source: "provider_refresh" };
+		}
+		return { ok: false, tool_count: toolCount, providers: refreshed && refreshed.providers || 0, error: "No provider returned any MCP tool schemas. The continuation remains queued and was not submitted without its tools." };
+	} catch (error) {
+		return { ok: false, tool_count: MCPToolCatalogCountTools(MCPToolCatalogCurrentProviders()), error: error && error.message ? error.message : String(error) };
+	}
 }
 
 function MCPToolCatalogHasConfiguredProviders() {
@@ -12064,7 +12312,7 @@ function MCPToolCatalogConsumeForcedDefinitions() {
 	const output = [];
 	const usedChars = { value: 0 };
 	const maxChars = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_schema_chars", MCP_CATALOG_MAX_SCHEMA_CHARS_DEFAULT, 4000, 200000);
-	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+	for (const [url, entry] of Object.entries(MCPToolCatalogCurrentProviders() || {})) {
 		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
 			const name = tool && tool.function && String(tool.function.name || "");
@@ -12158,7 +12406,7 @@ function MCPToolCatalogToolDefinitionsForModel(taskText) {
 	if (!MCPToolCatalogSchemaInjectionEnabled()) return [];
 	const candidates = [];
 	const disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools : [];
-	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+	for (const [url, entry] of Object.entries(MCPToolCatalogCurrentProviders() || {})) {
 		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
 			if (!tool || !tool.function || !tool.function.name || disabled.includes(tool.function.name)) continue;
@@ -12203,7 +12451,7 @@ function MCPToolCatalogToolDefinitionsForModel(taskText) {
 function MCPToolCatalogToolExposureStatus(taskText) {
 	const all = [];
 	const selected = MCPToolCatalogToolDefinitionsForModel(taskText);
-	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+	for (const [url, entry] of Object.entries(MCPToolCatalogCurrentProviders() || {})) {
 		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
 			if (tool && tool.function && tool.function.name && !(localsettings.disabled_mcp_tools || []).includes(tool.function.name)) all.push(tool.function.name);
@@ -12216,7 +12464,7 @@ function MCPToolCatalogSearch(query, providerHint, exactName) {
 	const words = String(query || "").toLowerCase().split(/[^a-z0-9_:-]+/).filter(word => word.length >= 2);
 	const hint = String(providerHint || "").toLowerCase();
 	const output = [];
-	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+	for (const [url, entry] of Object.entries(MCPToolCatalogCurrentProviders() || {})) {
 		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 		const identity = MCPToolCatalogProviderIdentity(url);
 		const providerId = MCPToolCatalogProviderId(url);
@@ -12248,7 +12496,7 @@ function MCPToolCatalogSearch(query, providerHint, exactName) {
 function MCPToolCatalogAllProvidersDiscovered(providerHint) {
 	const configured = MCPToolCatalogConfiguredProviderEntries(providerHint);
 	if (!configured.length) return false;
-	const cached = localsettings.cached_mcp_tools || {};
+	const cached = MCPToolCatalogCurrentProviders() || {};
 	return configured.every(([url]) => cached[url] && cached[url].discovery_status === "complete");
 }
 
@@ -12277,7 +12525,7 @@ function MCPToolCatalogNameEditSimilarity(left, right) {
 function MCPToolCatalogGetNameCandidateCorpus(providerHint) {
 	const output = [];
 	const hint = String(providerHint || "").toLowerCase();
-	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+	for (const [url, entry] of Object.entries(MCPToolCatalogCurrentProviders() || {})) {
 		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 		const providerId = MCPToolCatalogProviderId(url);
 		const identity = MCPToolCatalogProviderIdentity(url);
@@ -12397,7 +12645,7 @@ function MCPToolCatalogBuildInventory(providerHint) {
 	const enabledTools = [];
 	const disabledTools = [];
 	const notFullyDiscovered = [];
-	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+	for (const [url, entry] of Object.entries(MCPToolCatalogCurrentProviders() || {})) {
 		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 		const providerId = MCPToolCatalogProviderId(url);
 		const identity = MCPToolCatalogProviderIdentity(url);
@@ -12430,7 +12678,9 @@ function MCPToolCatalogBuildInventory(providerHint) {
 		tools: enabledTools,
 		disabled_tools: disabledTools,
 		providers_not_fully_discovered: notFullyDiscovered,
-		internal_tools: MCPToolCatalogCanResolveCatalog() ? [MCP_CATALOG_RESOLVER_NAME, MCP_SOURCE_RETRIEVE_NAME] : []
+		internal_tools: MCPToolCatalogCanResolveCatalog()
+			? [MCP_CATALOG_RESOLVER_NAME, MCP_SOURCE_RETRIEVE_NAME, ...(MCPToolCatalogGetToolRoute(MCP_BACKEND_DISCOVERY_TOOL_NAME) && !(localsettings.disabled_mcp_tools || []).includes(MCP_BACKEND_DISCOVERY_TOOL_NAME) ? [MCP_BACKEND_DISCOVERY_TOOL_NAME] : [])]
+			: []
 	};
 }
 
@@ -12860,7 +13110,7 @@ async function MCPToolCatalogResolveNeededTool(args) {
 			error: "No matching tool exists in the local cache, and automatic discovery of missing tools is disabled in settings. Ask the user to enable it or explicitly refresh the relevant provider." };
 	}
 
-	const signature = MCPToolCatalogSignature(localsettings.cached_mcp_tools || {});
+	const signature = MCPToolCatalogSignature(MCPToolCatalogCurrentProviders() || {});
 	const lookupKey = MCPToolCatalogHash((providerHint + "|" + (exactName || query).toLowerCase()).trim());
 	let catalog;
 	try {
@@ -12890,7 +13140,7 @@ async function MCPToolCatalogResolveNeededTool(args) {
 	}
 	const providers = MCPToolCatalogConfiguredProviderEntries(providerHint);
 	if (!providers.length) return { ok: false, status: providerHint ? "provider_hint_not_found" : "no_providers", refreshed: false, matches: [], error: providerHint ? "No configured MCP provider matches the supplied provider_hint. No discovery was performed." : "No configured MCP providers are available for discovery." };
-	const previous = MCPToolCatalogClone(localsettings.cached_mcp_tools || {});
+	const previous = MCPToolCatalogClone(MCPToolCatalogCurrentProviders() || {});
 	const next = MCPToolCatalogClone(previous);
 	const providerResults = [];
 	// tools/list is read-only discovery. Scan all configured providers when the
@@ -12970,7 +13220,7 @@ async function MCPToolCatalogResolveNeededTool(args) {
 		cache_persisted: cachePersisted,
 		provider_results: providerResults,
 		catalog_diagnostics: providerResults.map(item => ({ provider_id: item.provider_id, server_identity: item.server_identity, status: item.status, tool_count: item.tool_count, mcp_tools_list_attempted: item.mcp_tools_list_attempted, error: item.error || "" })),
-		available_tool_name_sample: enabledMatches.length || matches.length ? [] : Object.entries(localsettings.cached_mcp_tools || {}).filter(([url]) => MCPToolCatalogIsProviderCurrentlyConfigured(url)).flatMap(([, entry]) => (entry && Array.isArray(entry.tools) ? entry.tools : []).map(tool => MCPToolCatalogToolOriginalName(tool))).filter(Boolean).slice(0, 80),
+		available_tool_name_sample: enabledMatches.length || matches.length ? [] : Object.entries(MCPToolCatalogCurrentProviders() || {}).filter(([url]) => MCPToolCatalogIsProviderCurrentlyConfigured(url)).flatMap(([, entry]) => (entry && Array.isArray(entry.tools) ? entry.tools : []).map(tool => MCPToolCatalogToolOriginalName(tool))).filter(Boolean).slice(0, 80),
 		matches: enabledMatches.length > 0 ? enabledMatches : matches,
 		schema_staged: exposedToolNames.length > 0,
 		exposed_tool_names: exposedToolNames,
@@ -12991,7 +13241,7 @@ function MCPToolCatalogResolverToolDefinition() {
 		type: "function",
 		function: {
 			name: MCP_CATALOG_RESOLVER_NAME,
-			description: "Local KoboldAI Lite MCP catalog resolver. Use action=list for an inventory. For an unavailable tool name, it checks exact names and historical aliases, then ranks real provider-advertised alternatives using normalized name tokens, typo similarity, descriptions, and capability terms. For a capability request it can suggest relevant tools even when no exact name is supplied. Returned candidates include the real provider schema and are staged for the next generation; the model must adapt arguments to that schema. The resolver never invents aliases and never executes provider tools. If a known tool call has invalid arguments, Lite validates them against the cached JSON schema before execution and returns precise corrections. Failure responses include a structured reason object: inspect reason.retry_decision, reason.next_action, reason.target_tool, reason.retry_after_ms, and reason.argument_strategy before retrying. Never repeat the original call unchanged unless reason explicitly says it is safe. Missing schemas trigger bounded, read-only tools/list discovery across configured providers; the model does not need to infer internal provider IDs. Supply provider_hint only when deliberately restricting discovery. force_refresh=true bypasses lookup caches.",
+			description: "Local KoboldAI Lite MCP catalog resolver. Use action=list for an inventory. The catalog is open-world: every tool advertised by every configured MCP provider remains eligible even if it has no category or explicit capability mapping. For an unavailable tool name, it checks exact names and historical aliases, then ranks actual provider-advertised alternatives using normalized name tokens, typo similarity, descriptions, schema fields, and optional capability metadata. For a natural-language capability request it can suggest tools without requiring a predefined category. Returned candidates include the real provider schema and are staged for the next generation; the model must adapt arguments to that schema. The resolver never invents aliases and never executes provider tools. For broader discovery across the complete backend catalog—including tools omitted from the normal prompt due to schema-size limits—use koboldcpp_tool_discover. If a known tool call has invalid arguments, Lite validates them against the cached JSON schema before execution and returns precise corrections. Failure responses include a structured reason object: inspect reason.retry_decision, reason.next_action, reason.target_tool, reason.retry_after_ms, and reason.argument_strategy before retrying. Never repeat the original call unchanged unless reason explicitly says it is safe. Missing schemas trigger bounded, read-only tools/list discovery across configured providers; the model does not need to infer internal provider IDs. Supply provider_hint only when deliberately restricting discovery. force_refresh=true bypasses lookup caches.",
 			parameters: {
 				type: "object",
 				properties: {
@@ -13016,16 +13266,18 @@ function MCPSourceRetrieveToolDefinition() {
 		type: "function",
 		function: {
 			name: MCP_SOURCE_RETRIEVE_NAME,
-			description: "Retrieve a source by URL or research query using the currently configured MCP providers. For a URL, try appropriate direct retrieval capabilities first. If access is blocked, a CAPTCHA/browser challenge appears, the result is missing, or extraction is materially incomplete, discover alternative sources using available search or research capabilities, then retrieve candidate documents using suitable fetch/read capabilities when available. Compare source identity using titles, authors, dates, identifiers, versions and content; do not treat search snippets as retrieved full text. Return provenance, identity signals, retrieval status and unresolved gaps. This tool does not solve CAPTCHAs or bypass access controls. It uses actual cached provider schemas and calls only schema-compatible tools.",
+			description: "PRIMARY TOOL FOR LIVE EXTERNAL WEB RESEARCH AND SOURCE DISCOVERY. Use this tool when the task asks you to search the live web, find current studies, discover papers, compare clinical trials, locate recent publications, or research a topic across external sources—even when the user supplied NO URL, DOI, PMID, PMCID, title, or other identifier. A natural-language research question or topic by itself is sufficient. For open-ended discovery, call this tool with research_question containing the complete research question; do not wait for a URL or identifier. Example: research_question='Find and compare randomized clinical trials evaluating first-line antihypertensive drug classes, including outcomes and prescribing implications.' The tool first refreshes configured MCP tool catalogs using read-only tools/list calls (no additional model generation), so newly installed servers and previously unclassified tools are eligible without manual mappings. It then derives search queries, discovers candidate source URLs using available search/discovery capabilities, and retrieves accessible documents using available fetch/read capabilities. For an already-known URL, supply url; optionally supply research_question to guide alternative-source discovery if direct retrieval fails. This tool is for discovering and retrieving new external web sources. It is distinct from any optional local knowledge-base or indexed-document retrieval tools exposed by configured providers; use those provider tools when the task concerns material already stored in a local knowledge system. It uses actual configured MCP provider schemas, does not assume a provider-specific tool name, and never solves CAPTCHAs or bypasses access controls. It returns retrieved content, source provenance, identity signals, retrieval status, and unresolved gaps. Search snippets are discovery evidence, not retrieved full text.",
 			parameters: {
 				type: "object",
 				properties: {
-					url: { type: "string", description: "Original document URL. Use this for direct retrieval with fallback discovery." },
-					query: { type: "string", description: "Research query, document title, DOI, PMCID, PMID or other identifier. Use this to discover and retrieve sources." },
+					research_question: { type: "string", description: "FREE-FORM NATURAL-LANGUAGE WEB RESEARCH QUESTION. Use this for live web discovery when no URL or identifier is known. A complete question/topic is sufficient; examples: 'Compare clinical trial outcomes for ACE inhibitors versus ARBs in first-line hypertension treatment' or 'Find the latest pharmacological studies on thiazide-like diuretics'. Do not put a URL here unless it is part of the search question." },
+					url: { type: "string", description: "Optional known source URL. Use this for direct retrieval and, if blocked or incomplete, alternative-source discovery. This field is NOT required for general web research." },
+					query: { type: "string", description: "Backward-compatible alias for research_question. Accepts an unrestricted natural-language web-search question or topic, as well as a title, DOI, PMCID, PMID, or other identifier. A URL or identifier is NOT required." },
 					max_candidates: { type: "integer", minimum: 1, maximum: 6, default: 4, description: "Maximum alternative URLs to retrieve." },
 					max_search_queries: { type: "integer", minimum: 1, maximum: 4, default: 3, description: "Maximum distinct search queries to issue." },
 					max_total_chars: { type: "integer", minimum: 4000, maximum: 60000, default: 24000, description: "Maximum combined extracted text returned across all sources." },
-					force_discovery: { type: "boolean", default: false, description: "Refresh configured provider tool catalogs before retrieval when true." }
+					force_discovery: { type: "boolean", default: false, description: "Force an immediate provider tools/list refresh before retrieval." },
+					refresh_catalog: { type: "boolean", default: true, description: "Refresh all configured MCP provider tool catalogs before live research. This is read-only discovery, not an extra model generation. Defaults to true so newly installed servers and previously unclassified tools are eligible without manual capability mappings. Set false only when deliberately reusing a recently refreshed catalog." }
 				},
 				required: []
 			}
@@ -13164,16 +13416,16 @@ function MCPSourceBuildToolArgs(tool, task) {
 	for (const [rawName, property] of Object.entries(info.properties)) {
 		const name = rawName.toLowerCase().replace(/[^a-z0-9]/g, "");
 		const types = MCPSourceSchemaTypes(property);
-		if (property && Object.prototype.hasOwnProperty.call(property, "const")) { args[rawName] = property.const; continue; }
 		const isArray = types.includes("array");
 		const isString = types.includes("string");
 		const isNumber = types.includes("integer") || types.includes("number");
 		const isBoolean = types.includes("boolean");
+		const propertyDescription = String(property && property.description || "").toLowerCase();
 		// Honour provider-declared defaults first. They are part of the actual schema.
 		if (Object.prototype.hasOwnProperty.call(property || {}, "default")) args[rawName] = property.default;
-		if (["url", "uri", "sourceurl", "documenturl", "targeturl", "weburl", "documenturi"].includes(name) && url && !isArray && isString) args[rawName] = url;
-		else if (["urls", "urllist", "links", "sources"].includes(name) && isArray && urls.length) args[rawName] = urls;
-		else if (["query", "q", "searchquery", "keywords", "question", "topic", "searchterm", "terms", "textquery"].includes(name) && query && isString) args[rawName] = query;
+		if ((["url", "uri", "sourceurl", "documenturl", "targeturl", "weburl", "documenturi"].includes(name) || /(?:source|document|target|web)\s*(?:url|uri)|\burl\b|\buri\b/.test(propertyDescription)) && url && !isArray && isString) args[rawName] = url;
+		else if ((["urls", "urllist", "links", "sources"].includes(name) || /(?:source|document|target)\s*(?:urls|links)|\burls?\b|\blinks?\b/.test(propertyDescription)) && isArray && urls.length) args[rawName] = urls;
+		else if ((["query", "q", "searchquery", "keywords", "question", "topic", "searchterm", "terms", "textquery", "searchtext", "expression", "pattern"].includes(name) || /(?:search|query|keywords?|question|topic|terms?|what to find|what to look for)/.test(propertyDescription)) && query && isString) args[rawName] = query;
 		else if (["maxresults", "numresults", "limit", "count", "topk", "maxitems", "resultscount", "numberofresults"].includes(name) && isNumber) {
 			const upper = Number.isFinite(property.maximum) ? property.maximum : 10;
 			const lower = Number.isFinite(property.minimum) ? property.minimum : 1;
@@ -13206,7 +13458,7 @@ function MCPSourceBuildToolArgs(tool, task) {
 
 function MCPSourceToolCorpus(kind) {
 	const candidates = [];
-	for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools || {})) {
+	for (const [url, entry] of Object.entries(MCPToolCatalogCurrentProviders() || {})) {
 		if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 		for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
 			if (!tool || !tool.function || !tool.function.name) continue;
@@ -13216,15 +13468,19 @@ function MCPSourceToolCorpus(kind) {
 			const description = String(tool.function.description || "");
 			const props = MCPSourceSchemaProperties(tool).properties;
 			const propertyNames = Object.keys(props).map(v => v.toLowerCase());
+			const propertyDescriptions = Object.entries(props).map(([key, value]) => key + " " + String(value && value.description || "")).join(" ").toLowerCase();
 			const name = (original + " " + alias).toLowerCase();
 			const desc = description.toLowerCase();
 			let score = 0;
 			if (kind === "search") {
-				if (/\bsearch\b/.test(name)) score += 100;
-				if (/\bresearch\b/.test(name)) score += 65;
-				if (/search (?:the )?(?:web|internet|sources|papers|articles)/.test(desc)) score += 60;
-				if (/search query|search term|keywords/.test(propertyNames.join(" "))) score += 35;
-				if (propertyNames.some(v => ["query", "q", "search_query", "keywords", "question"].includes(v))) score += 25;
+				// Open-world search discovery: providers may describe this operation as
+				// finding, locating, querying, crawling, or scanning external resources.
+				if (/\b(search|research|find|discover|locate|lookup|query|crawl|scan)\b/.test(name)) score += 90;
+				if (/\b(search|research|find|discover|locate|lookup|query|crawl|scan)\b/.test(desc)) score += 28;
+				if (/\b(web|internet|external|public|network|peer|p2p|distributed|repository|repositories|database|index|document|paper|publication|article|source|record|resource)\b/.test(desc)) score += 24;
+				if (/\b(search|find|discover|locate|query|lookup|crawl)\b.{0,80}\b(web|internet|network|peer|p2p|distributed|document|paper|publication|article|source|record|resource)\b/.test(desc)) score += 38;
+				if (/search query|search term|keywords|search expression|search criteria/.test(propertyNames.join(" ") + " " + propertyDescriptions)) score += 35;
+				if (propertyNames.some(v => ["query", "q", "search_query", "keywords", "question", "topic", "terms", "searchterm", "expression", "pattern", "searchtext"].includes(v)) || /(?:search|query|keywords?|question|topic|terms?)\s*(?:to use|to look for|to search|phrase|expression)/.test(propertyDescriptions)) score += 25;
 			} else {
 				if (/^fetch$/.test(original)) score += 110;
 				if (/fetch_batch|batch_fetch/.test(name)) score += 95;
@@ -13234,7 +13490,10 @@ function MCPSourceToolCorpus(kind) {
 				if (propertyNames.some(v => ["url", "uri", "source_url", "document_url", "target_url"].includes(v))) score += 30;
 				if (propertyNames.some(v => ["urls", "url_list", "links", "sources"].includes(v))) score += 25;
 			}
-			if (name.startsWith("context_") || /knowledge base|graph|stored chunk|project archive/.test(desc)) score -= 120;
+			// Prefer external-source tools for web discovery without hard-coding
+			// any provider name or tool prefix. Local indexed-knowledge tools remain
+			// discoverable through the complete catalog and the backend discovery tool.
+			if (/(?:indexed|local|project) (?:knowledge|document|source)|stored (?:chunk|passage)|knowledge graph|project archive/.test(desc) && !/(?:web|internet|external|public) (?:search|source|document|network)/.test(desc)) score -= 90;
 			if (score > 0) candidates.push({ provider_url: url, alias, original_name: original, description, tool, score, properties: props, provider_id: MCPToolCatalogProviderId(url) });
 		}
 	}
@@ -13330,13 +13589,21 @@ function MCPSourceTrimContent(text, budget) {
 async function MCPSourceRetrieve(args) {
 	args = args && typeof args === "object" ? args : {};
 	const originalUrl = String(args.url || "").trim();
-	const query = String(args.query || "").trim();
-	if (!originalUrl && !query) return { ok: false, status: "invalid_input", error: "Supply url or query." };
+	// research_question is the preferred explicit field for open-ended live web
+	// discovery. query remains supported as a backward-compatible alias.
+	const query = String(args.research_question || args.query || "").trim();
+	const retrievalMode = originalUrl ? (query ? "url_recovery_with_research_context" : "direct_url_retrieval") : "live_web_discovery";
+	if (!originalUrl && !query) return { ok: false, status: "invalid_input", reason: { code: "missing_url_and_research_question", explanation: "Supply a URL for direct retrieval or a free-form research_question for live web discovery. A DOI, PMID, PMCID, title, or identifier is optional, not required.", retry_decision: "retry_with_research_question_or_url", next_action: "provide_free_form_research_question", target_tool: MCP_SOURCE_RETRIEVE_NAME, retry_after_ms: 0, argument_strategy: "Use research_question for an open-ended web research objective; use url only when a specific source URL is already known." }, error: "Supply a URL or a free-form research_question. A URL or identifier is not required for live web discovery." };
 	const maxCandidates = Math.max(1, Math.min(6, Number(args.max_candidates || 4)));
 	const maxSearchQueries = Math.max(1, Math.min(4, Number(args.max_search_queries || 3)));
 	let remainingChars = Math.max(4000, Math.min(60000, Number(args.max_total_chars || 24000)));
-	if (args.force_discovery === true || !MCPSourceToolCorpus("fetch").length || !MCPSourceToolCorpus("search").length) {
-		await MCPToolCatalogResolveNeededTool({ query: "search web sources and retrieve or read the contents of HTTP URLs", force_refresh: true });
+	// Refresh the aggregate provider catalog before live research by default.
+	// This is a read-only tools/list scan (not another model generation) and
+	// makes newly configured MCP servers/tools eligible even when Lite's local
+	// cache predates a KoboldCpp restart. Set refresh_catalog=false only when
+	// deliberately reusing a recently refreshed catalog.
+	if (args.force_discovery === true || args.refresh_catalog !== false || !MCPSourceToolCorpus("fetch").length || !MCPSourceToolCorpus("search").length) {
+		await MCPToolCatalogResolveNeededTool({ action: "list", list_all: true, force_refresh: true });
 	}
 	const fetchTools = MCPSourceToolCorpus("fetch");
 	const searchTools = MCPSourceToolCorpus("search");
@@ -13461,7 +13728,8 @@ async function MCPSourceRetrieve(args) {
 	return {
 		ok: usefulDirect || usefulAlternatives.length > 0,
 		status,
-		input: { url: originalUrl || null, query: query || null },
+		input: { mode: retrievalMode, url: originalUrl || null, research_question: query || null, query: query || null },
+		operation_explanation: retrievalMode === "live_web_discovery" ? "The input was interpreted as a free-form live web research question. No URL or identifier was required." : (retrievalMode === "url_recovery_with_research_context" ? "The supplied URL was retrieved with the research question used to guide alternative-source discovery." : "The supplied URL was treated as a direct source retrieval request."),
 		original_source: direct,
 		search_queries: queries,
 		search_reports: searchReports,
@@ -13479,7 +13747,7 @@ async function MCPSourceRetrieve(args) {
 }
 
 function MCPToolCatalogStatus() {
-	const providers = localsettings.cached_mcp_tools || {};
+	const providers = MCPToolCatalogCurrentProviders() || {};
 	const output = Object.entries(providers).map(([url, entry]) => ({
 		provider_id: MCPToolCatalogProviderId(url),
 		server_identity: MCPToolCatalogProviderIdentity(url),
@@ -13527,19 +13795,31 @@ function MCPToolCatalogStatus() {
 			allowedtools.push(MCPToolCatalogResolverToolDefinition());
 			allowedtools.push(MCPSourceRetrieveToolDefinition());
 		}
+		// KoboldCpp's catalog-wide discovery tool is always exposed when present,
+		// even if broad schema injection is disabled or relevance/size limits omit it.
+		// It searches the complete open-world catalog, including unclassified tools.
+		const discoveryRoute = MCPToolCatalogGetToolRoute(MCP_BACKEND_DISCOVERY_TOOL_NAME);
+		const disabledTools = new Set(Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools : []);
+		if (MCPToolCatalogCanResolveCatalog() && discoveryRoute && discoveryRoute.tool && discoveryRoute.tool.function && !disabledTools.has(MCP_BACKEND_DISCOVERY_TOOL_NAME)) {
+			if (!allowedtools.some(item => item && item.function && item.function.name === MCP_BACKEND_DISCOVERY_TOOL_NAME)) {
+				allowedtools.push({ type: "function", function: MCPToolCatalogClone(discoveryRoute.tool.function) });
+			}
+		}
 		return allowedtools;
 	}
 	function MCPToolIsAllowed(toolName)
 	{
-		if (toolName === MCP_CATALOG_RESOLVER_NAME || toolName === MCP_SOURCE_RETRIEVE_NAME) return MCPToolCatalogCanResolveCatalog();
-		if (!toolName || !localsettings.cached_mcp_tools || Object.keys(localsettings.cached_mcp_tools).length === 0) return false;
+		if (toolName === MCP_CATALOG_RESOLVER_NAME || toolName === MCP_SOURCE_RETRIEVE_NAME || toolName === MCP_SOURCE_RETRIEVE_LEGACY_NAME) return MCPToolCatalogCanResolveCatalog();
+		const providers = MCPToolCatalogCurrentProviders();
+		if (!toolName || !providers || Object.keys(providers).length === 0) return false;
 		if (Array.isArray(localsettings.disabled_mcp_tools) && localsettings.disabled_mcp_tools.includes(toolName)) return false;
 		return MCPToolCatalogGetToolRoute(toolName) !== null;
 	}
 	function MCPToolCatalogGetToolRoute(toolName)
 	{
-		if (!toolName || !localsettings.cached_mcp_tools) return null;
-		for (const [url, entry] of Object.entries(localsettings.cached_mcp_tools)) {
+		const providers = MCPToolCatalogCurrentProviders();
+		if (!toolName || !providers) return null;
+		for (const [url, entry] of Object.entries(providers)) {
 			if (!MCPToolCatalogIsProviderCurrentlyConfigured(url)) continue;
 			for (const tool of (entry && Array.isArray(entry.tools) ? entry.tools : [])) {
 				if (tool && tool.function && tool.function.name === toolName) {
@@ -13748,7 +14028,7 @@ function MCPToolCatalogStatus() {
 	function MCPToolCallInternal(mcp_client, selectedTool, toolArgs) {
 		return new Promise(function(resolve, reject) {
 			// Validate inputs
-			if (!localsettings.cached_mcp_tools || Object.keys(localsettings.cached_mcp_tools).length === 0 || !selectedTool) {
+			if (!MCPToolCatalogCurrentProviders() || Object.keys(MCPToolCatalogCurrentProviders()).length === 0 || !selectedTool) {
 				reject(new Error("tool call invalid parameters"));
 				return;
 			}
@@ -13775,6 +14055,152 @@ function MCPToolCatalogStatus() {
 			});
 		});
 	}
+	// Recover complete Gemma-style native tool-call blocks that a backend may
+	// return as assistant text instead of structured API tool_calls. This is a
+	// generic protocol adapter: names and schemas always come from the live MCP
+	// catalog; no provider or tool name is hardcoded.
+	function MCPNativeParseLooseArguments(source) {
+		let input = String(source || "").replace(/<\|"\|>/g, '"').trim();
+		let pos = 0;
+		function fail(message) { throw new Error("Native tool arguments: " + message + " at offset " + pos); }
+		function ws() { while (pos < input.length && /\s/.test(input[pos])) pos++; }
+		function readString() {
+			const quote = input[pos++];
+			let out = "";
+			while (pos < input.length) {
+				const ch = input[pos++];
+				if (ch === quote) return out;
+				if (ch === "\n" || ch === "\r") fail("newline inside quoted string");
+				if (ch !== "\\") { out += ch; continue; }
+				if (pos >= input.length) fail("unfinished string escape");
+				const esc = input[pos++];
+				const map = { '"':'"', "'":"'", "\\":"\\", "/":"/" };
+				if (Object.prototype.hasOwnProperty.call(map, esc)) out += map[esc];
+				else if (esc === "u" && /^[0-9a-fA-F]{4}$/.test(input.slice(pos, pos + 4))) { out += String.fromCharCode(parseInt(input.slice(pos, pos + 4), 16)); pos += 4; }
+				else if (esc === "x" && /^[0-9a-fA-F]{2}$/.test(input.slice(pos, pos + 2))) { out += String.fromCharCode(parseInt(input.slice(pos, pos + 2), 16)); pos += 2; }
+				else { // Preserve Windows paths and other non-JSON escapes.
+					out += "\\" + esc;
+				}
+			}
+			fail("unterminated quoted string");
+		}
+		function readBareKey() {
+			const start = pos;
+			while (pos < input.length && /[A-Za-z0-9_$.-]/.test(input[pos])) pos++;
+			if (start === pos) fail("expected object key");
+			return input.slice(start, pos);
+		}
+		function parseValue(depth) {
+			if (depth > 40) fail("maximum nesting depth exceeded");
+			ws();
+			const ch = input[pos];
+			if (ch === '"' || ch === "'") return readString();
+			if (ch === "{") {
+				pos++; ws(); const obj = {};
+				if (input[pos] === "}") { pos++; return obj; }
+				while (pos < input.length) {
+					ws();
+					const key = (input[pos] === '"' || input[pos] === "'") ? readString() : readBareKey();
+					ws(); if (input[pos++] !== ":") fail("expected ':' after object key");
+					obj[key] = parseValue(depth + 1); ws();
+					if (input[pos] === "}") { pos++; return obj; }
+					if (input[pos++] !== ",") fail("expected ',' or '}'");
+					ws(); if (input[pos] === "}") { pos++; return obj; }
+				}
+				fail("unterminated object");
+			}
+			if (ch === "[") {
+				pos++; ws(); const arr = [];
+				if (input[pos] === "]") { pos++; return arr; }
+				while (pos < input.length) {
+					arr.push(parseValue(depth + 1)); ws();
+					if (input[pos] === "]") { pos++; return arr; }
+					if (input[pos++] !== ",") fail("expected ',' or ']'");
+					ws(); if (input[pos] === "]") { pos++; return arr; }
+				}
+				fail("unterminated array");
+			}
+			const start = pos;
+			while (pos < input.length && !/[\s,\]}]/.test(input[pos])) pos++;
+			if (start === pos) fail("expected value");
+			const token = input.slice(start, pos);
+			if (token === "true") return true;
+			if (token === "false") return false;
+			if (token === "null") return null;
+			if (/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(token)) return Number(token);
+			return token; // Unquoted enum/string literal.
+		}
+		ws();
+		const value = parseValue(0);
+		ws();
+		if (pos !== input.length) fail("unexpected trailing content");
+		if (!value || typeof value !== "object" || Array.isArray(value)) fail("arguments must be an object");
+		return value;
+	}
+	function MCPNativeParseToolCallBody(body) {
+		const text = String(body || "").trim();
+		const match = /^call\s*:\s*([A-Za-z0-9_.:-]+)\s*/i.exec(text);
+		if (!match) throw new Error("Native tool call does not begin with call:ToolName");
+		const argumentText = text.slice(match[0].length).trim();
+		if (!argumentText.startsWith("{")) throw new Error("Native tool call has no argument object");
+		return { name: match[1], arguments: MCPNativeParseLooseArguments(argumentText) };
+	}
+	function MCPNativeToolCallRecoveryGate(responseText, existingToolCalls, opmode, catalogReady) {
+		const markerPresent = typeof responseText === "string" && responseText.includes("<|tool_call>");
+		const existingCallsPresent = Array.isArray(existingToolCalls) && existingToolCalls.length > 0;
+		// HTMLSelectElement.value is a string ("4"), while older saved settings may be numeric (4).
+		const instructMode = Number(opmode) === 4;
+		const ready = catalogReady === true;
+		let blockedReason = null;
+		if (!markerPresent) blockedReason = "no_native_tool_call_marker";
+		else if (existingCallsPresent) blockedReason = "structured_tool_calls_already_present";
+		else if (!instructMode) blockedReason = "not_instruct_mode";
+		// Catalog availability is diagnostic, not a parsing gate. A recovered call
+		// must enter the normal MCP path so Lite can return a structured resolver or
+		// provider-unavailable result instead of leaking raw protocol markup.
+		return {
+			marker_present: markerPresent,
+			existing_tool_calls_present: existingCallsPresent,
+			instruct_mode: instructMode,
+			mcp_catalog_ready: ready,
+			should_parse: markerPresent && !existingCallsPresent && instructMode,
+			blocked_reason: blockedReason,
+			catalog_warning: markerPresent && instructMode && !ready ? "mcp_catalog_not_ready" : null
+		};
+	}
+	function MCPParseNativeToolCallMarkup(responseText) {
+		const text = String(responseText || "");
+		if (!text.includes("<|tool_call>")) return null;
+		const marker = /<\|tool_call>([\s\S]*?)(?:\\)*<tool_call\|>/g;
+		const calls = [];
+		let resultText = "";
+		let previousEnd = 0;
+		let match;
+		while ((match = marker.exec(text)) !== null) {
+			if (calls.length >= 8) return { ok: false, error: "Too many native tool-call blocks in one response." };
+			let parsed;
+			try { parsed = MCPNativeParseToolCallBody(match[1]); }
+			catch (error) { return { ok: false, error: error && error.message ? error.message : String(error) }; }
+			resultText += text.slice(previousEnd, match.index);
+			previousEnd = marker.lastIndex;
+			calls.push({ id: "native-" + Date.now().toString(36) + "-" + calls.length + "-" + Math.random().toString(36).slice(2, 8), type: "function", function: { name: parsed.name, arguments: JSON.stringify(parsed.arguments) }, _lite_native_markup_recovered: true });
+		}
+		if (!calls.length) return { ok: false, error: "An opening native tool-call marker was present, but no complete closing marker was found." };
+		const suffix = text.slice(previousEnd);
+		if (suffix.trim() && !/^(?:\s|<\|(?:im_end|endoftext|eos_token)\|>)*$/i.test(suffix))
+			return { ok: false, error: "Native tool-call markup was not terminal; refusing to execute a call embedded in ordinary assistant prose." };
+		resultText += suffix;
+		return { ok: true, text: resultText.trim(), tool_calls: calls };
+	}
+	function MCPNativeRecoverIncomingText(responseText, existingToolCalls, opmode) {
+		const text = String(responseText == null ? "" : responseText);
+		if (Number(opmode) !== 4 || !text.includes("<|tool_call>")) return { recovered: false, text, tool_calls: [], reason: "not_instruct_mode_or_no_marker" };
+		if (Array.isArray(existingToolCalls) && existingToolCalls.length > 0) return { recovered: false, text, tool_calls: [], reason: "structured_tool_calls_already_present" };
+		const parsed = MCPParseNativeToolCallMarkup(text);
+		if (!parsed || !parsed.ok) return { recovered: false, text, tool_calls: [], reason: parsed && parsed.error ? parsed.error : "no_complete_native_call" };
+		return { recovered: true, text: parsed.text, tool_calls: parsed.tool_calls, reason: "native_markup_converted_to_structured_tool_calls" };
+	}
+
 	function MCPToolCallFinishDirect(toolcall_obj, callresp, visibleText)
 	{
 		// Only use direct rendering for the single local inventory operation.
@@ -13848,6 +14274,82 @@ function MCPToolCatalogStatus() {
 			render_gametext(false,false);
 		}
 	}
+	async function MCPBackendDiscoveryPrepareResult(response, discoveryRoute) {
+		const responseText = MCPSourceResponseText(response);
+		let payload = null;
+		try { payload = JSON.parse(responseText); } catch (error) { payload = null; }
+		if (!payload || typeof payload !== "object" || !Array.isArray(payload.candidates)) {
+			return {
+				ok: false,
+				status: "backend_discovery_response_unrecognized",
+				response: responseText.slice(0, 12000),
+				instruction: "The backend discovery tool did not return its documented candidate list. Do not invent a tool name. Use the local catalog resolver or refresh provider catalogs."
+			};
+		}
+		const stagedNames = [];
+		const notStaged = [];
+		const disabled = new Set(Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools : []);
+		const providers = MCPToolCatalogClone(MCPToolCatalogCurrentProviders() || {});
+		const providerUrl = discoveryRoute && discoveryRoute.url;
+		if (providerUrl && providerUrl !== "custom_tools") {
+			if (!providers[providerUrl]) providers[providerUrl] = { apikey: discoveryRoute.apikey || null, tools: [], discovery_status: "complete", last_discovered_at: Date.now(), last_error: "" };
+			if (!Array.isArray(providers[providerUrl].tools)) providers[providerUrl].tools = [];
+		}
+		for (let candidateIndex = 0; candidateIndex < payload.candidates.length; candidateIndex++) {
+			const candidate = payload.candidates[candidateIndex];
+			const alias = String(candidate && (candidate.exposed_name || candidate.tool) || "");
+			if (!alias || stagedNames.includes(alias)) continue;
+			if (stagedNames.length >= 4) { notStaged.push(alias); continue; }
+			if (!candidate || !candidate.inputSchema || typeof candidate.inputSchema !== "object" || Array.isArray(candidate.inputSchema)) { notStaged.push(alias); continue; }
+			if (!providerUrl || providerUrl === "custom_tools") { notStaged.push(alias); continue; }
+			// The backend catalog is authoritative and may be newer than Lite's
+			// IndexedDB cache after mcp.json or a provider tool list changes. Import
+			// or replace the exact returned schema and route it through the same
+			// aggregate MCP endpoint; this does not depend on a Lite-side provider scan.
+			const schemaTool = {
+				type: "function",
+				function: {
+					name: alias,
+					description: (candidate.server ? "[" + String(candidate.server) + "] " : "") + String(candidate.description || ""),
+					parameters: MCPToolCatalogClone(candidate.inputSchema)
+				},
+				_mcp: {
+					original_name: alias,
+					title: "",
+					input_schema: MCPToolCatalogClone(candidate.inputSchema),
+					output_schema: null,
+					annotations: {},
+					meta: { koboldcpp: { server: String(candidate.server || ""), original_name: String(candidate.tool || ""), route_id: String(candidate.route_id || "") } }
+				}
+			};
+			const existingIndex = providers[providerUrl].tools.findIndex(tool => tool && tool.function && tool.function.name === alias);
+			if (existingIndex >= 0) providers[providerUrl].tools[existingIndex] = schemaTool;
+			else providers[providerUrl].tools.push(schemaTool);
+			localsettings.cached_mcp_tools = MCPToolCatalogClone(providers);
+			pending_cached_mcp_tools = MCPToolCatalogClone(providers);
+			if (disabled.has(alias)) { notStaged.push(alias); continue; }
+			mcp_tool_catalog_forced_exposure.add(alias);
+			stagedNames.push(alias);
+		}
+		if (stagedNames.length && providerUrl && providerUrl !== "custom_tools") {
+			try { await MCPToolCatalogSaveCatalog(providers); }
+			catch (error) { console.warn("[MCP Catalog] Discovered backend schemas are available for this session but could not be persisted:", error); }
+			try { if (typeof Render_MCP_Tools === "function") Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools); } catch (error) {}
+		}
+		return {
+			...payload,
+			tool_exposure: {
+				staged_for_next_generation: stagedNames,
+				not_staged: notStaged,
+				staging_limit: 4,
+				reason: notStaged.length ? "Only up to four enabled candidates with complete schemas were staged. Disabled, schema-incomplete, or unsupported custom-provider candidates were not staged." : "The highest-ranked candidate schemas were staged using the exact backend-advertised input schemas and aggregate MCP routes."
+			},
+			instruction: stagedNames.length
+				? "The listed candidate schemas are staged for the next generation. Select an appropriate candidate and invoke its exact exposed tool name using the staged schema. Discovery did not execute any candidate."
+				: "No candidate schema was staged. Do not claim a provider operation occurred. Refresh the catalog or use the local resolver to obtain an exact current schema."
+		};
+	}
+
 	function MCPToolCall(toolcall_obj)
 	{
 		if(!toolcall_obj || !toolcall_obj.tool_calls || toolcall_obj.tool_calls.length==0)
@@ -13876,7 +14378,7 @@ function MCPToolCatalogStatus() {
 		// Generic source retrieval is a Lite-local orchestrator over the currently
 		// configured MCP providers. It never bypasses site challenges; it searches
 		// for accessible alternative representations and returns provenance.
-		if (callname === MCP_SOURCE_RETRIEVE_NAME) {
+		if (callname === MCP_SOURCE_RETRIEVE_NAME || callname === MCP_SOURCE_RETRIEVE_LEGACY_NAME) {
 			pending_response_id = "toolcall-source-retrieve-" + Date.now().toString(36);
 			MCPSourceRetrieve(callargs).then(result => {
 				callresp.content = JSON.stringify(result);
@@ -13989,6 +14491,12 @@ function MCPToolCatalogStatus() {
 				});
 			}
 			MCPToolCallPromise.then(async function (response) {
+				if (callname === MCP_BACKEND_DISCOVERY_TOOL_NAME) {
+					const discoveryResult = await MCPBackendDiscoveryPrepareResult(response, route);
+					callresp.content = JSON.stringify(discoveryResult);
+					MCPToolCallFinishCurrent(toolcall_obj, callresp);
+					return;
+				}
 				const responseText = MCPSourceResponseText(response);
 				const responseStatus = MCPSourceClassifyOutcome(responseText, "");
 				const isSourceRetrievalTool = MCPSourceToolCorpus("fetch").some(candidate => candidate.alias === callname);
@@ -14035,7 +14543,7 @@ function MCPToolCatalogStatus() {
 				if (MCPToolCatalogIsUnknownToolError(message) && MCPToolCatalogAutoDiscoverEnabled()) {
 					const refreshed = await MCPToolCatalogRefreshOneProvider(route.url, { apikey: route.apikey }).catch(refreshError => ({ok:false,error:refreshError.message || String(refreshError)}));
 					if (refreshed && refreshed.ok) {
-						const previous = MCPToolCatalogClone(localsettings.cached_mcp_tools || {});
+						const previous = MCPToolCatalogClone(MCPToolCatalogCurrentProviders() || {});
 						const next = MCPToolCatalogClone(previous);
 						next[route.url] = { apikey: route.apikey, tools: refreshed.tools, discovery_status: "complete", last_discovered_at: Date.now(), last_error: "" };
 						const newDisabled = MCPToolCatalogRebuildToolAliases(next, previous, localsettings.disabled_mcp_tools || []);
@@ -14073,7 +14581,18 @@ function MCPToolCatalogStatus() {
 	}
 	function parseMcpUrls() {
 		const textarea = document.getElementById('mcpurls');
-		const lines = textarea.value.split('\n').filter(line => line.trim());
+		const settingsPanel = document.getElementById('settingscontainer');
+		const settingsPanelOpen = !!(settingsPanel && !settingsPanel.classList.contains('hidden'));
+		// The MCP URL textarea is populated lazily by display_settings(). Startup
+		// continuation recovery and context compaction can run before that dialog
+		// has ever been opened. Outside the dialog, use the persisted setting rather
+		// than the still-empty DOM field. While the dialog is open, always honor its
+		// live value (including an intentional empty value before Save Settings).
+		const hasPersistedUrls = !!(localsettings && typeof localsettings.saved_mcp_urls === 'string');
+		const configuredText = settingsPanelOpen
+			? String(textarea ? textarea.value : '')
+			: (hasPersistedUrls ? localsettings.saved_mcp_urls : String(textarea ? textarea.value : ''));
+		const lines = configuredText.split('\n').filter(line => line.trim());
 		const servers = {};
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i];
@@ -14088,7 +14607,11 @@ function MCPToolCatalogStatus() {
 			}
 			servers[url] = { apikey: apiKey, tools:[] };
 		}
-		if(document.getElementById("kcpp_mcp_bridge").checked && is_using_kcpp_with_mcp())
+		const bridgeControl = document.getElementById("kcpp_mcp_bridge");
+		const bridgeEnabled = settingsPanelOpen
+			? !!(bridgeControl && bridgeControl.checked)
+			: !!(localsettings && localsettings.kcpp_mcp_bridge);
+		if(bridgeEnabled && is_using_kcpp_with_mcp())
 		{
 			let url = apply_proxy_url(custom_kobold_endpoint + koboldcpp_mcp_endpoint);
 			servers[url] = { apikey: (custom_kobold_key!=""?custom_kobold_key:null), tools:[] };
@@ -14101,17 +14624,17 @@ function MCPToolCatalogStatus() {
 	function Fetch_MCP_Tools()
 	{
 		const toolscontainer = document.getElementById('tools_list_container');
-		toolscontainer.innerHTML = "<p>Refreshing MCP tool catalogs from configured providers...</p>";
+		if (toolscontainer) toolscontainer.innerHTML = "<p>Refreshing MCP tool catalogs from configured providers...</p>";
 		// Serialize explicit refresh after one-time IndexedDB hydration so a click
 		// during startup cannot overwrite a newer cache with a stale settings view.
 		return MCPToolCatalogHydrateFromIndexedDB().then(() => {
 			const urlsobj = parseMcpUrls();
 			const urls = Object.keys(urlsobj);
 			if (!urls.length) {
-				toolscontainer.innerHTML = "<p>No MCP providers are configured. Add a provider or enable custom tools first.</p>";
+				if (toolscontainer) toolscontainer.innerHTML = "<p>No MCP providers are configured. Add a provider or enable custom tools first.</p>";
 				return { providers: 0, complete: 0, failed: 0 };
 			}
-			const previous = MCPToolCatalogClone(pending_cached_mcp_tools || localsettings.cached_mcp_tools || {});
+			const previous = MCPToolCatalogClone(MCPToolCatalogCurrentProviders() || {});
 			const fetchPromises = urls.map(async url => {
 				const config = urlsobj[url] || {};
 				const previousEntry = previous[url] || { apikey: config.apikey || null, tools: [] };
@@ -14147,6 +14670,9 @@ function MCPToolCatalogStatus() {
 				const newDisabled = MCPToolCatalogRebuildToolAliases(next, previous, pending_disabled_mcp_tools || localsettings.disabled_mcp_tools || []);
 				pending_cached_mcp_tools = next;
 				pending_disabled_mcp_tools = newDisabled;
+				localsettings.cached_mcp_tools = MCPToolCatalogClone(next);
+				localsettings.disabled_mcp_tools = newDisabled.slice();
+				mcp_tool_catalog_hydrated = true;
 				mcp_tool_catalog_data = mcp_tool_catalog_data || { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, providers: {}, missing_lookups: {}, failed_lookups: {} };
 				mcp_tool_catalog_data.missing_lookups = {};
 				let cachePersisted = true;
@@ -14161,12 +14687,118 @@ function MCPToolCatalogStatus() {
 			});
 		}).catch(error => {
 			console.error("MCP catalog refresh failed:", error);
-			toolscontainer.innerHTML = "<p>MCP catalog refresh failed. Existing cached tools were not intentionally cleared; check the console.</p>";
+			if (toolscontainer) toolscontainer.innerHTML = "<p>MCP catalog refresh failed. Existing cached tools were not intentionally cleared; check the console.</p>";
 			throw error;
 		});
 	}
+	function mcp_backend_reload_status(message, isError=false)
+	{
+		const status = document.getElementById("backend_mcp_reload_status");
+		if (status) {
+			status.textContent = String(message || "");
+			status.style.opacity = isError ? "1" : "0.8";
+			status.style.fontWeight = isError ? "bold" : "normal";
+		}
+	}
+
+	async function mcp_backend_reload_request(method, route)
+	{
+		if (!custom_kobold_endpoint) throw new Error("No KoboldCpp backend endpoint is connected.");
+		const base = String(custom_kobold_endpoint).replace(/\/+$/, "") + "/api/extra/mcp/" + route;
+		const url = apply_proxy_url(base, true);
+		const headers = get_kobold_header();
+		const response = await fetch(url, { method, headers, cache: "no-store" });
+		let data;
+		try { data = await response.json(); }
+		catch (error) { throw new Error("KoboldCpp MCP reload endpoint returned invalid JSON (HTTP " + response.status + ")."); }
+		if (!response.ok) {
+			const message = data && (data.message || data.error || data.detail);
+			throw new Error((typeof message === "string" ? message : JSON.stringify(message || data)) + " (HTTP " + response.status + ")");
+		}
+		return data;
+	}
+
+	async function MCPToolCatalogRefreshBackendBridge()
+	{
+		const urlsobj = parseMcpUrls() || {};
+		const bridgeUrl = apply_proxy_url(custom_kobold_endpoint + koboldcpp_mcp_endpoint);
+		if (!Object.prototype.hasOwnProperty.call(urlsobj, bridgeUrl)) return { refreshed: false, reason: "KoboldCpp MCP Bridge is not enabled in Lite settings." };
+		await MCPToolCatalogHydrateFromIndexedDB();
+		const previous = MCPToolCatalogClone(MCPToolCatalogCurrentProviders() || {});
+		const config = urlsobj[bridgeUrl] || {};
+		const refreshed = await MCPToolCatalogRefreshOneProvider(bridgeUrl, config);
+		if (!refreshed.ok) throw new Error("KoboldCpp MCP Bridge could not refresh its tool catalog: " + String(refreshed.error || "provider discovery failed"));
+		const next = MCPToolCatalogClone(MCPToolCatalogCurrentProviders() || {});
+		const oldEntry = previous[bridgeUrl] || {};
+		next[bridgeUrl] = {
+			apikey: config.apikey || oldEntry.apikey || null,
+			tools: refreshed.tools || [],
+			discovery_status: "complete",
+			last_discovered_at: Date.now(),
+			last_error: ""
+		};
+		const disabled = MCPToolCatalogRebuildToolAliases(next, previous, pending_disabled_mcp_tools || localsettings.disabled_mcp_tools || []);
+		pending_cached_mcp_tools = next;
+		pending_disabled_mcp_tools = disabled;
+		localsettings.cached_mcp_tools = MCPToolCatalogClone(next);
+		localsettings.disabled_mcp_tools = disabled.slice();
+		mcp_tool_catalog_data = mcp_tool_catalog_data || { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, providers: {}, missing_lookups: {}, failed_lookups: {} };
+		mcp_tool_catalog_data.missing_lookups = {};
+		await MCPToolCatalogSaveCatalog(next);
+		Render_MCP_Tools(next, disabled);
+		return { refreshed: true, tool_count: (refreshed.tools || []).length };
+	}
+
+	async function Reload_Backend_MCPs()
+	{
+		const button = document.getElementById("reload_backend_mcp_btn");
+		if (button && button.disabled) return;
+		if (!custom_kobold_endpoint || !koboldcpp_version) {
+			mcp_backend_reload_status("Connect to a KoboldCpp backend to reload its configured MCP servers.", true);
+			return;
+		}
+		if (button) { button.disabled = true; button.textContent = "Reloading..."; }
+		mcp_backend_reload_status("Requesting an in-process reload of KoboldCpp's mcp.json...");
+		try {
+			const accepted = await mcp_backend_reload_request("POST", "reload");
+			if (accepted.status !== "running" && accepted.accepted === false) throw new Error(accepted.message || "A backend MCP reload is already running.");
+			let result = accepted;
+			let attempts = 0;
+			while (result.status === "running" && attempts < 600) {
+				await new Promise(resolve => setTimeout(resolve, 1000));
+				result = await mcp_backend_reload_request("GET", "reload/status");
+				attempts++;
+				if (result.status === "running") {
+					const elapsed = Math.round(attempts);
+					mcp_backend_reload_status("KoboldCpp is reconnecting backend MCP servers and discovering tools... (" + elapsed + "s)");
+				}
+			}
+			if (result.status === "running") throw new Error("Backend MCP reload is still running. Check again shortly; the existing backend remains available during discovery.");
+			if (result.status !== "complete") {
+				const details = Array.isArray(result.providers) ? result.providers.filter(item => item && item.error).map(item => item.name + ": " + item.error).join("; ") : "";
+				throw new Error(String(result.message || "KoboldCpp backend MCP reload failed.") + (details ? " Details: " + details : ""));
+			}
+			let bridgeMessage = "";
+			try {
+				const bridge = await MCPToolCatalogRefreshBackendBridge();
+				bridgeMessage = bridge.refreshed ? " Lite's KoboldCpp bridge cache was refreshed (" + bridge.tool_count + " tools)." : " " + bridge.reason;
+			} catch (refreshError) {
+				bridgeMessage = " Backend reload succeeded, but Lite's bridge cache refresh failed: " + String(refreshError.message || refreshError);
+			}
+			const providerSummary = Array.isArray(result.providers)
+				? result.providers.map(item => item.name + "=" + item.status + " (" + Number(item.tool_count || 0) + " tools)").join(", ")
+				: "";
+			mcp_backend_reload_status("Backend MCP reload complete: " + Number(result.provider_count || 0) + " provider(s), " + Number(result.tool_count || 0) + " tools. " + providerSummary + bridgeMessage);
+		} catch (error) {
+			mcp_backend_reload_status("Backend MCP reload failed: " + String(error.message || error), true);
+		} finally {
+			if (button) { button.disabled = false; button.textContent = "Reload Backend MCPs"; }
+		}
+	}
+
 	function Clear_MCP_Tools()
 	{
+		console.warn("[MCP Catalog] Explicit cache-clear action invoked by the UI:", new Error().stack || "stack unavailable");
 		pending_cached_mcp_tools = {};
 		pending_disabled_mcp_tools = [];
 		localsettings.cached_mcp_tools = {};
@@ -29944,6 +30576,23 @@ function MCPToolCatalogStatus() {
 	/* split: src/generation/incoming.js */
 	function handle_incoming_text(gentxt, genworker, genmdl, genkudos) {
 		retry_in_progress = false;
+		// Final-boundary fallback: recognize native tool-call markup immediately
+		// before any stop-sequence/formatting logic can alter it. This is the last
+		// common path before assistant text is committed to the visible transcript.
+		// Catalog readiness is intentionally not a parse gate; the normal MCP path
+		// determines whether execution, discovery, approval, or an error is possible.
+		const incomingNative = MCPNativeRecoverIncomingText(gentxt, synchro_polled_resptoolcalls, localsettings && localsettings.opmode);
+		if (incomingNative.recovered) {
+			gentxt = incomingNative.text;
+			synchro_polled_resptoolcalls = incomingNative.tool_calls;
+			last_stop_reason = "tool_calls";
+			console.warn("[MCP] Recovered native tool-call markup at the final incoming-text boundary; dispatching through the normal MCP pipeline.", {
+				tool_names: incomingNative.tool_calls.map(item => item.function.name),
+				catalog_ready: (typeof MCPToolCatalogCanResolveCatalog === "function" ? MCPToolCatalogCanResolveCatalog() : false)
+			});
+		} else if (incomingNative.reason && incomingNative.reason !== "not_instruct_mode_or_no_marker" && incomingNative.reason !== "structured_tool_calls_already_present") {
+			console.error("[MCP] Native tool-call markup reached incoming-text handling but could not be safely parsed; no provider call was made.", incomingNative.reason);
+		}
 		//handle stopping tokens if they got missed (eg. horde)
 		gentxt = trim_extra_stop_seqs(gentxt,true);
 		let mychatname = get_my_multiplayer_chatname();
@@ -31438,6 +32087,26 @@ function MCPToolCatalogStatus() {
 							poll_in_progress = false;
 						}
 					}
+					// Some local model templates emit Gemma native tool-call markers as
+					// assistant text instead of returning structured API tool_calls. Recover
+					// only complete terminal blocks, then feed them through the same MCP
+					// validation, catalog-resolution, approval and execution path.
+					const nativeHasMarker = typeof synchro_polled_response === "string" && synchro_polled_response.includes("<|tool_call>");
+					const nativeCatalogReady = nativeHasMarker && Number(localsettings.opmode) === 4 ? MCPToolCatalogCanResolveCatalog() : false;
+					const nativeGate = MCPNativeToolCallRecoveryGate(synchro_polled_response, synchro_polled_resptoolcalls, localsettings.opmode, nativeCatalogReady);
+					if (nativeGate.should_parse) {
+						const nativeMarkup = MCPParseNativeToolCallMarkup(synchro_polled_response);
+						if (nativeMarkup && nativeMarkup.ok && nativeMarkup.tool_calls.length) {
+							synchro_polled_response = nativeMarkup.text;
+							synchro_polled_resptoolcalls = nativeMarkup.tool_calls;
+							last_stop_reason = "tool_calls";
+							console.warn("[MCP] Recovered native tool-call markup from assistant text and routed it through normal MCP execution.", nativeMarkup.tool_calls.map(item => item.function.name));
+						} else if (nativeMarkup && !nativeMarkup.ok) {
+							console.warn("[MCP] Native tool-call marker was not executed because its syntax was incomplete or ambiguous:", nativeMarkup.error);
+						}
+					} else if (nativeGate.marker_present && !nativeGate.existing_tool_calls_present) {
+						console.warn("[MCP] Native tool-call marker detected but recovery was gated; no literal tool-call text should be mistaken for an executed operation.", nativeGate);
+					}
 					if (synchro_polled_response != null)
 					{
 						console.log("sync request: handle recv reply");
@@ -31472,7 +32141,7 @@ function MCPToolCatalogStatus() {
 						render_gametext(true,false); //only scroll to bottom if autoscroll is on
 						sync_multiplayer(false);
 					}
-					if(synchro_polled_resptoolcalls && synchro_polled_resptoolcalls.length>0 && localsettings.cached_mcp_tools)
+					if(synchro_polled_resptoolcalls && synchro_polled_resptoolcalls.length>0)
 					{
 						//if valid, execute the tool call and get the result
 						let savedcallobj = {"tool_calls": synchro_polled_resptoolcalls};
@@ -31487,7 +32156,12 @@ function MCPToolCatalogStatus() {
 
 						if(localsettings.tools_auto_exec)
 						{
+							console.warn("[MCP] Dispatching recovered/structured tool call through MCPToolCall.", savedcallobj.tool_calls.map(item => item.function && item.function.name));
 							MCPToolCall(savedcallobj);
+						}
+						else
+						{
+							console.warn("[MCP] Tool call parsed but not executed because Automatically Execute Tools is disabled; approval is required.");
 						}
 
 						synchro_polled_resptoolcalls = null;
@@ -33221,7 +33895,7 @@ function MCPToolCatalogStatus() {
 	}
 	function execute_waiting_toolcall()
 	{
-		if(toolcall_waiting_approve && localsettings.cached_mcp_tools && Object.keys(localsettings.cached_mcp_tools).length > 0)
+		if(toolcall_waiting_approve && Object.keys(MCPToolCatalogCurrentProviders() || {}).length > 0)
 		{
 			MCPToolCall(toolcall_waiting_approve);
 			render_gametext(false,false);
@@ -39072,8 +39746,13 @@ function MCPToolCatalogStatus() {
 							<button type="button" id="clear_mcp_btn" class="btn btn-primary push-right" style="width:80px; padding:2px 3px;font-size:12px;" onclick="Clear_MCP_Tools()">Remove All</button>
 							<button type="button" id="connect_mcp_btn" class="btn btn-primary" style="width:126px; padding:2px 3px;font-size:12px; margin: 0px 0px 0px 3px;" onclick="Fetch_MCP_Tools()">Connect / Refresh All</button>
 						</div>
+						<div class="settinglabel" style="margin-top:5px;">
+							<div class="justifyleft">Reload MCPs configured in the KoboldCpp backend <span class="helpicon">?<span class="helptext">Re-reads the backend's configured mcp.json, reconnects those MCP servers, and rediscovers their tools in the running KoboldCpp process. This is separate from Connect / Refresh All, which refreshes Lite's directly configured provider URLs. A backend restart is not required.</span></span></div>
+							<button type="button" id="reload_backend_mcp_btn" class="btn btn-primary" style="width:176px;padding:2px 3px;font-size:12px;" onclick="Reload_Backend_MCPs()">Reload Backend MCPs</button>
+						</div>
+						<div id="backend_mcp_reload_status" style="font-size:11px;opacity:0.8;margin:3px 0 6px;">Backend MCP reload is available when connected to a KoboldCpp server started with an MCP configuration file.</div>
 
-						<div style="font-size:11px;opacity:0.75;margin:3px 0 6px;">Connect / Refresh All performs an explicit provider scan. Normal generations and context rollovers reuse cached schemas; they do not rediscover MCP tools.</div>
+						<div style="font-size:11px;opacity:0.75;margin:3px 0 6px;">Connect / Refresh All scans Lite's configured providers. Reload Backend MCPs re-reads the KoboldCpp process's mcp.json and rebuilds its in-process MCP connections.</div>
 						<h3>Persistent MCP Tool Catalog</h3>
 						<div class="settinglabel">
 							<div class="justifyleft">Enable persistent tool catalog <span class="helpicon">?<span class="helptext">Store discovered MCP tool schemas in a separate IndexedDB catalog, independently of chat history. Turning this off pauses the separate IndexedDB catalog but preserves its data, does not disable MCP tool calling, and does not delete provider/tool settings. Lite falls back to its settings-based cached tool list. Re-enable the catalog to reuse the preserved IndexedDB copy.</span></span></div>
