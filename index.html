@@ -4596,6 +4596,7 @@ Current version indicated by LITEVER below.
 		saved_xtts_url: default_xtts_base,
 		saved_alltalk_url: default_alltalk_base,
 		saved_mcp_urls: "",
+		kcpp_device_loss_recovery_enabled: false, //opt-in recovery after Vulkan physical-device loss
 		prev_custom_endpoint_type: 0, //show a reconnect box to custom endpoint if needed. 0 is horde, otherwise its dropdown value+1
 		prev_custom_endpoint_model_dict: {}, //we may not be able to match, but set it if we do
 		prev_custom_endpoint_manual_model_dict: {}, //explicitly entered models may be valid even when omitted from a model list
@@ -14691,6 +14692,58 @@ function MCPToolCatalogStatus() {
 			throw error;
 		});
 	}
+	function kcpp_device_recovery_set_status(message, isError=false)
+	{
+		const status = document.getElementById("kcpp_device_recovery_status");
+		if (status) {
+			status.textContent = String(message || "");
+			status.style.opacity = isError ? "1" : "0.85";
+			status.style.fontWeight = isError ? "bold" : "normal";
+		}
+	}
+
+	async function KcppDeviceRecoveryConfigure(enabled, silent=false)
+	{
+		enabled = !!enabled;
+		if (!custom_kobold_endpoint || !koboldcpp_version) {
+			kcpp_device_recovery_set_status(enabled
+				? "Enabled in Lite. The preference will be applied when a KoboldCpp backend connects."
+				: "Automatic Vulkan device-loss recovery is disabled.");
+			return { applied: false, pending_connection: true };
+		}
+		try {
+			const base = String(custom_kobold_endpoint).replace(/\/+$/, "") + "/api/extra/device-recovery/config";
+			const url = apply_proxy_url(base, true);
+			const response = await fetch(url, {
+				method: "POST",
+				headers: Object.assign({}, get_kobold_header(), { "Content-Type": "application/json" }),
+				body: JSON.stringify({ enabled }),
+				cache: "no-store"
+			});
+			let data = {};
+			try { data = await response.json(); }
+			catch (error) { throw new Error("KoboldCpp returned invalid device-recovery configuration data (HTTP " + response.status + ")."); }
+			if (enabled && data && data.supported === false) {
+				kcpp_device_recovery_set_status(data.message || "Automatic device recovery is unavailable because this backend is not using Vulkan.", true);
+				return data;
+			}
+			if (!response.ok) {
+				const detail = data && (data.message || data.error || data.detail);
+				throw new Error((typeof detail === "string" ? detail : JSON.stringify(detail || data)) + " (HTTP " + response.status + ")");
+			}
+			const fallback = enabled
+				? "Automatic Vulkan device-loss recovery is enabled. The backend will rescan every 60 seconds after a device-loss error."
+				: "Automatic Vulkan device-loss recovery is disabled.";
+			kcpp_device_recovery_set_status(data.message || fallback, false);
+			return data;
+		} catch (error) {
+			const message = String(error && error.message ? error.message : error);
+			kcpp_device_recovery_set_status("Could not apply the device-recovery setting: " + message + ". The preference remains saved in Lite.", true);
+			if (!silent) console.warn("KoboldCpp device-recovery configuration failed:", error);
+			return { applied: false, error: message };
+		}
+	}
+
 	function mcp_backend_reload_status(message, isError=false)
 	{
 		const status = document.getElementById("backend_mcp_reload_status");
@@ -21129,6 +21182,9 @@ function MCPToolCatalogStatus() {
 									koboldcpp_version = data.version;
 									console.log("KoboldCpp Detected: " + koboldcpp_version);
 									setTimeout(() => {
+										KcppDeviceRecoveryConfigure(localsettings.kcpp_device_loss_recovery_enabled === true, true);
+									}, 0);
+									setTimeout(() => {
 										context_management_startup_recovery().catch(error => console.warn("Context-management endpoint recovery failed:", error));
 									}, 0);
 									document.getElementById("connectstatus").innerHTML = (`<span style='cursor: pointer;' onclick='fetch_koboldcpp_perf()'>KoboldCpp ${koboldcpp_version}</a>`);
@@ -23067,6 +23123,8 @@ function MCPToolCatalogStatus() {
 		document.getElementById("tools_auto_exec").checked = localsettings.tools_auto_exec;
 		document.getElementById("corsproxy_mcp").checked = localsettings.corsproxy_mcp;
 		document.getElementById("kcpp_mcp_bridge").checked = localsettings.kcpp_mcp_bridge;
+		document.getElementById("kcpp_device_loss_recovery_enabled").checked = localsettings.kcpp_device_loss_recovery_enabled === true;
+		void KcppDeviceRecoveryConfigure(localsettings.kcpp_device_loss_recovery_enabled === true, true);
 		document.getElementById("mcpurls").value = localsettings.saved_mcp_urls;
 		pending_cached_mcp_tools = JSON.parse(JSON.stringify(localsettings.cached_mcp_tools));
 		pending_disabled_mcp_tools = JSON.parse(JSON.stringify(localsettings.disabled_mcp_tools));
@@ -24255,6 +24313,8 @@ function MCPToolCatalogStatus() {
 		localsettings.tools_auto_exec = (document.getElementById("tools_auto_exec").checked ? true : false);
 		localsettings.corsproxy_mcp = (document.getElementById("corsproxy_mcp").checked ? true : false);
 		localsettings.kcpp_mcp_bridge = (document.getElementById("kcpp_mcp_bridge").checked ? true : false);
+		localsettings.kcpp_device_loss_recovery_enabled = (document.getElementById("kcpp_device_loss_recovery_enabled").checked ? true : false);
+		void KcppDeviceRecoveryConfigure(localsettings.kcpp_device_loss_recovery_enabled, false);
 		localsettings.saved_mcp_urls = document.getElementById("mcpurls").value.trim();
 		localsettings.cached_mcp_tools = JSON.parse(JSON.stringify(pending_cached_mcp_tools));
 		pending_disabled_mcp_tools = [];
@@ -39748,11 +39808,15 @@ function MCPToolCatalogStatus() {
 						</div>
 						<div class="settinglabel" style="margin-top:5px;">
 							<div class="justifyleft">Reload MCPs configured in the KoboldCpp backend <span class="helpicon">?<span class="helptext">Re-reads the backend's configured mcp.json, reconnects those MCP servers, and rediscovers their tools in the running KoboldCpp process. This is separate from Connect / Refresh All, which refreshes Lite's directly configured provider URLs. A backend restart is not required.</span></span></div>
-							<button type="button" id="reload_backend_mcp_btn" class="btn btn-primary" style="width:176px;padding:2px 3px;font-size:12px;" onclick="Reload_Backend_MCPs()">Reload Backend MCPs</button>
+							<button type="button" id="reload_backend_mcp_btn" class="btn btn-primary push-right" style="width:176px;flex:0 0 176px;" onclick="Reload_Backend_MCPs()">Reload Backend MCPs</button>
 						</div>
-						<div id="backend_mcp_reload_status" style="font-size:11px;opacity:0.8;margin:3px 0 6px;">Backend MCP reload is available when connected to a KoboldCpp server started with an MCP configuration file.</div>
-
-						<div style="font-size:11px;opacity:0.75;margin:3px 0 6px;">Connect / Refresh All scans Lite's configured providers. Reload Backend MCPs re-reads the KoboldCpp process's mcp.json and rebuilds its in-process MCP connections.</div>
+						<div class="settinglabel" id="backend_mcp_reload_status">Backend MCP reload is available when connected to a KoboldCpp server started with an MCP configuration file.</div>
+						<div class="settinglabel">Connect / Refresh All scans Lite's configured providers. Reload Backend MCPs re-reads the KoboldCpp process's mcp.json and rebuilds its in-process MCP connections.</div>
+						<div class="settinglabel">
+							<div class="justifyleft">Automatically recover from Vulkan device loss <span class="helpicon">?<span class="helptext">Off by default. When enabled on a Vulkan-backed KoboldCpp instance, an ErrorDeviceLost generation failure schedules automatic recovery. The backend waits for active requests to drain, rescans available Vulkan devices every 60 seconds, and performs a clean KoboldCpp process restart/model reload when a device is visible. If no Vulkan device is available, the backend remains online without a loaded model and keeps rescanning once per minute. The reload interrupts generation and briefly disconnects the UI. Not applicable to CUDA or CPU backends.</span></span></div>
+							<input title="Automatically recover from Vulkan device loss" type="checkbox" id="kcpp_device_loss_recovery_enabled" class="push-right">
+						</div>
+						<div class="settinglabel" id="kcpp_device_recovery_status">Automatic Vulkan device-loss recovery is disabled.</div>
 						<h3>Persistent MCP Tool Catalog</h3>
 						<div class="settinglabel">
 							<div class="justifyleft">Enable persistent tool catalog <span class="helpicon">?<span class="helptext">Store discovered MCP tool schemas in a separate IndexedDB catalog, independently of chat history. Turning this off pauses the separate IndexedDB catalog but preserves its data, does not disable MCP tool calling, and does not delete provider/tool settings. Lite falls back to its settings-based cached tool list. Re-enable the catalog to reuse the preserved IndexedDB copy.</span></span></div>
