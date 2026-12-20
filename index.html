@@ -7523,6 +7523,7 @@ var context_management_supported = false;
 var context_management_capabilities = null;
 var context_management_artifact_policy = null;
 var context_management_resume_prompt_key_prefix = "context_management_resume_";
+var context_management_resume_completed_key_prefix = "context_management_resume_completed_";
 var context_management_pending_request_key_prefix = "context_management_user_request_";
 var context_management_continuity_cache = null;
 var context_management_continuity_session_id = "";
@@ -7531,6 +7532,9 @@ var context_management_continuity_failure = null;
 var context_management_active_task_id = "";
 var context_management_last_request_capture = { task_id: "", text: "", at: 0, response_seen: false };
 var context_management_internal_resume_dispatch = false;
+var context_management_resume_dispatch_sessions = new Set();
+var context_management_resume_retry_timers = Object.create(null);
+var context_management_resume_retry_attempts = Object.create(null);
 
 function context_management_continuity_key(sessionId) {
 	return "context_continuity_ledger_" + String(sessionId || context_management_get_session_id());
@@ -8196,13 +8200,41 @@ async function context_management_prepare_autonomous_task_for_compaction(snapsho
 	return control;
 }
 
+function context_management_recover_autonomous_control_from_ledger(ledger, pendingRequest = "") {
+	if (!ledger || !Array.isArray(ledger.tasks)) return null;
+	const taskId = String(ledger.active_task_id || context_management_active_task_id || "");
+	const task = ledger.tasks.find(item => item && item.task_id === taskId);
+	const execution = task && task.execution && typeof task.execution === "object" ? task.execution : null;
+	if (!task || !execution || execution.mode !== "autonomous" || !["active", "paused_for_compaction"].includes(String(execution.status || ""))) return null;
+	let remaining = Math.max(0, Math.floor(Number(execution.remaining_seconds) || 0));
+	if (execution.status === "active" && execution.active_started_at) {
+		const activeSince = Date.parse(execution.active_started_at);
+		if (Number.isFinite(activeSince)) remaining = Math.max(0, remaining - Math.floor((Date.now() - activeSince) / 1000));
+	}
+	if (remaining <= 0) return null;
+	return {
+		task_id: task.task_id,
+		mode: "autonomous",
+		status: "paused_for_compaction",
+		requested_duration_seconds: Math.max(1, Math.floor(Number(execution.requested_duration_seconds) || remaining)),
+		remaining_seconds: remaining,
+		started_at: String(execution.started_at || task.created_at || ""),
+		paused_at: String(execution.paused_at || new Date().toISOString()),
+		resume_count: Math.max(0, Math.floor(Number(execution.resume_count) || 0))
+	};
+}
+
 function context_management_restore_autonomous_control_from_snapshot(snapshot, meta) {
 	const metadata = snapshot && snapshot.metadata && typeof snapshot.metadata === "object" ? snapshot.metadata : {};
-	const control = metadata.autonomous_task && typeof metadata.autonomous_task === "object" ? metadata.autonomous_task : null;
+	let control = metadata.autonomous_task && typeof metadata.autonomous_task === "object" ? metadata.autonomous_task : null;
+	if (!control || control.mode !== "autonomous" || !Number.isFinite(Number(control.remaining_seconds))) {
+		control = context_management_recover_autonomous_control_from_ledger(snapshot && snapshot.continuity_ledger, metadata.pending_user_request || meta.pending_user_request || "");
+	}
 	if (!control || control.mode !== "autonomous" || !Number.isFinite(Number(control.remaining_seconds))) return false;
 	meta.autonomous_task = control;
 	meta.resume_required = true;
 	meta.pending_user_request = String(metadata.pending_user_request || meta.pending_user_request || "").trim();
+	if (!meta.pending_user_request && snapshot && typeof snapshot.pending_user_request === "string") meta.pending_user_request = snapshot.pending_user_request.trim();
 	context_management_resume_required = true;
 	if (meta.pending_user_request) context_management_pending_user_request = meta.pending_user_request;
 	context_management_active_task_id = String(control.task_id || context_management_active_task_id || "");
@@ -8361,8 +8393,166 @@ function context_management_show_compaction_receipt(meta, checkpointState) {
 	msgbox(receipt, "Context Compaction Complete");
 	return true;
 }
+function context_management_schedule_resume_retry(sessionId) {
+	const sid = String(sessionId || context_management_get_session_id());
+	if (context_management_resume_retry_timers[sid]) clearTimeout(context_management_resume_retry_timers[sid]);
+	const delays = [5000, 10000, 20000, 30000];
+	const attempt = Math.max(0, Number(context_management_resume_retry_attempts[sid] || 0));
+	const delay = delays[Math.min(attempt, delays.length - 1)];
+	context_management_resume_retry_attempts[sid] = Math.min(attempt + 1, delays.length - 1);
+	console.warn("[ACM] Autonomous continuation for " + sid + " remains queued; retrying catalog restoration/dispatch in " + delay + " ms.");
+	context_management_resume_retry_timers[sid] = setTimeout(() => {
+		delete context_management_resume_retry_timers[sid];
+		void context_management_attempt_resume_dispatch(sid);
+	}, delay);
+}
+
+async function context_management_set_resume_execution_status(sessionId, status) {
+	try {
+		const ledger = await context_management_load_continuity_ledger(sessionId);
+		const taskId = String(ledger.active_task_id || context_management_active_task_id || "");
+		const task = ledger.tasks.find(item => item && item.task_id === taskId);
+		if (!task || !task.execution || task.execution.mode !== "autonomous") return false;
+		const execution = task.execution;
+		const now = new Date().toISOString();
+		let changed = false;
+		if (status === "active" && execution.status !== "active") {
+			execution.status = "active";
+			execution.active_started_at = now;
+			execution.last_resumed_at = now;
+			execution.paused_at = "";
+			execution.resume_count = Number(execution.resume_count || 0) + 1;
+			task.task_state = "active_autonomous";
+			changed = true;
+		} else if (status === "paused_for_compaction" && execution.status === "active") {
+			const activeSince = Date.parse(execution.active_started_at || "");
+			if (Number.isFinite(activeSince)) {
+				execution.remaining_seconds = Math.max(0, Number(execution.remaining_seconds || 0) - Math.floor((Date.now() - activeSince) / 1000));
+			}
+			execution.status = "paused_for_compaction";
+			execution.active_started_at = "";
+			execution.paused_at = now;
+			changed = true;
+		}
+		if (changed) {
+			task.updated_at = now;
+			await context_management_save_continuity_ledger(sessionId, ledger);
+		}
+		return true;
+	} catch (error) {
+		console.warn("[ACM] Could not update autonomous execution state around continuation dispatch:", error);
+		return false;
+	}
+}
+
+async function context_management_attempt_resume_dispatch(sessionId) {
+	const sid = String(sessionId || context_management_get_session_id());
+	if (context_management_resume_dispatch_sessions.has(sid)) return false;
+	context_management_resume_dispatch_sessions.add(sid);
+	const resumeKey = context_management_resume_prompt_key_prefix + sid;
+	const completedKey = context_management_resume_completed_key_prefix + sid;
+	let generationCompleted = false;
+	try {
+		let completedMarker = await indexeddb_load(completedKey, null);
+		if (!completedMarker) {
+			try { completedMarker = localStorage.getItem(completedKey); } catch (e) {}
+		}
+		if (completedMarker === "complete") {
+			// Generation already completed in a prior attempt; only finish queue cleanup.
+			generationCompleted = true;
+			await indexeddb_save(resumeKey, "", true);
+			delete context_management_resume_retry_attempts[sid];
+			if (context_management_resume_retry_timers[sid]) {
+				clearTimeout(context_management_resume_retry_timers[sid]);
+				delete context_management_resume_retry_timers[sid];
+			}
+			return true;
+		}
+		const savedPrompt = await indexeddb_load(resumeKey, null);
+		if (typeof savedPrompt !== "string" || !savedPrompt.trim()) {
+			delete context_management_resume_retry_attempts[sid];
+			return false;
+		}
+
+		await context_management_restore_pending_user_request(sid);
+		const restoredLedger = await context_management_load_continuity_ledger(sid);
+		context_management_active_task_id = String(restoredLedger.active_task_id || context_management_active_task_id || "");
+		if (!context_management_pending_user_request && context_management_active_task_id) {
+			const activeTask = restoredLedger.tasks.find(task => task && task.task_id === context_management_active_task_id);
+			context_management_pending_user_request = context_management_get_task_request(activeTask);
+		}
+
+		// Rebuild schemas from the rollover snapshot/durable catalog. If the user
+		// refreshes backend MCPs while this continuation is queued, the next retry
+		// sees the refreshed catalog without requiring a Lite reload.
+		const catalogReady = await MCPToolCatalogRestoreForContinuation(sid);
+		if (!catalogReady || !catalogReady.ok) {
+			await context_management_set_resume_execution_status(sid, "paused_for_compaction");
+			console.warn("[ACM] Autonomous continuation remains queued because MCP schemas are unavailable:", catalogReady);
+			context_management_schedule_resume_retry(sid);
+			return false;
+		}
+
+		await context_management_set_resume_execution_status(sid, "active");
+		let submission;
+		context_management_internal_resume_dispatch = true;
+		try {
+			submission = submit_generation(savedPrompt);
+		} finally {
+			context_management_internal_resume_dispatch = false;
+		}
+		// submit_generation is an asyncRunner and returns a Promise. Keep the
+		// durable prompt until that Promise settles; clearing it before awaiting
+		// loses the continuation on asynchronous submission/generation errors.
+		await Promise.resolve(submission);
+		generationCompleted = true;
+		// Persist a completion marker before clearing the queue key. If IndexedDB
+		// cleanup fails, a later retry can clear the stale prompt without replaying
+		// an autonomous task that has already finished.
+		try {
+			await indexeddb_save(completedKey, "complete", true);
+		} catch (markerError) {
+			try { localStorage.setItem(completedKey, "complete"); }
+			catch (fallbackError) {
+				console.error("[ACM] Generation completed, but its replay-prevention marker could not be persisted:", markerError, fallbackError);
+				throw markerError;
+			}
+		}
+		await indexeddb_save(resumeKey, "", true);
+		delete context_management_resume_retry_attempts[sid];
+		if (context_management_resume_retry_timers[sid]) {
+			clearTimeout(context_management_resume_retry_timers[sid]);
+			delete context_management_resume_retry_timers[sid];
+		}
+		console.info("[ACM] Autonomous continuation completed successfully.", { session_id: sid });
+		return true;
+	} catch (error) {
+		if (!generationCompleted) await context_management_set_resume_execution_status(sid, "paused_for_compaction");
+		console.error(generationCompleted
+			? "[ACM] Continuation completed, but queue cleanup failed; retrying cleanup without replaying generation:"
+			: "[ACM] Automatic autonomous continuation dispatch failed; prompt retained for retry:", error);
+		context_management_schedule_resume_retry(sid);
+		return false;
+	} finally {
+		context_management_internal_resume_dispatch = false;
+		context_management_resume_dispatch_sessions.delete(sid);
+	}
+}
+
 async function context_management_apply_rollover(meta, checkpointState) {
 	if (!meta || !meta.new_session_id || !checkpointState) throw new Error("Rollover is missing its verified checkpoint or new session ID");
+	if ((!meta.autonomous_task || meta.resume_required !== true) && checkpointState.continuity_ledger) {
+		const recoveredControl = context_management_recover_autonomous_control_from_ledger(
+			checkpointState.continuity_ledger,
+			meta.pending_user_request || checkpointState.pending_user_request || ""
+		);
+		if (recoveredControl) {
+			meta.autonomous_task = recoveredControl;
+			meta.resume_required = true;
+			meta.pending_user_request = String(meta.pending_user_request || checkpointState.pending_user_request || "").trim();
+			console.warn("[ACM] Recovered autonomous continuation control from the compacted task ledger:", recoveredControl.task_id);
+		}
+	}
 	const pendingRequest = String(meta.pending_user_request || checkpointState.pending_user_request || "").trim();
 	if (meta.resume_required && !pendingRequest) {
 		throw new Error("Refusing session rollover: the interrupted user request was not captured. The original conversation and verified archive have been retained; no invented continuation will be submitted.");
@@ -8381,13 +8571,15 @@ async function context_management_apply_rollover(meta, checkpointState) {
 			if (activeTask) {
 				const execution = activeTask.execution && typeof activeTask.execution === "object" ? activeTask.execution : {};
 				execution.mode = "autonomous";
-				execution.status = "active";
+				// Keep execution paused until the continuation is actually dispatched.
+				// MCP catalog restoration and browser startup time must not consume the
+				// autonomous work budget.
+				execution.status = "paused_for_compaction";
 				execution.requested_duration_seconds = Number(autonomous.requested_duration_seconds || execution.requested_duration_seconds) || Number(autonomous.remaining_seconds);
 				execution.remaining_seconds = Math.max(0, Math.floor(Number(autonomous.remaining_seconds) || 0));
-				execution.active_started_at = new Date().toISOString();
-				execution.last_resumed_at = execution.active_started_at;
-				execution.paused_at = "";
-				execution.resume_count = Number(autonomous.resume_count || execution.resume_count || 0) + 1;
+				execution.active_started_at = "";
+				execution.paused_at = new Date().toISOString();
+				execution.resume_count = Number(autonomous.resume_count || execution.resume_count || 0);
 				activeTask.execution = execution;
 				activeTask.task_state = "active_autonomous";
 				ledger.active_task_id = activeTask.task_id;
@@ -8468,30 +8660,8 @@ async function context_management_apply_rollover(meta, checkpointState) {
 	context_management_show_compaction_receipt(meta, checkpointState);
 
 	if (resumePrompt) {
-		const resumeKey = context_management_resume_prompt_key_prefix + newSessionId;
-		setTimeout(async () => {
-			try {
-				// Tool schemas are application state, not conversation state. Restore them
-				// before consuming the one-shot continuation prompt.
-				const catalogReady = await MCPToolCatalogRestoreForContinuation(newSessionId);
-				if (!catalogReady.ok) {
-					console.error("[ACM] Continuation paused because the MCP catalog could not be restored:", catalogReady);
-					msgbox("Compaction succeeded, but the MCP tool catalog is empty or unavailable. The autonomous continuation remains safely queued and was not submitted without its tools. Open Settings → Persistent MCP Tool Catalog, use Connect / Refresh All, then reload Lite to resume. Details: " + String(catalogReady.error || "No tools were returned."), "MCP Catalog Recovery Required");
-					return;
-				}
-				const savedPrompt = await indexeddb_load(resumeKey, null);
-				if (typeof savedPrompt === "string" && savedPrompt) {
-					// Mark at-most-once dispatch only after the catalog is available.
-					await indexeddb_save(resumeKey, "", true);
-					context_management_internal_resume_dispatch = true;
-					try { submit_generation(savedPrompt); }
-					finally { context_management_internal_resume_dispatch = false; }
-				}
-			} catch (error) {
-				console.error("Automatic resume could not be submitted. The compacted state remains in Memory.", error);
-				msgbox("The conversation was compacted successfully, but automatic continuation could not be submitted. Your work remains in Memory and the continuation request has been retained.", "Context Maintenance");
-			}
-		}, 500);
+		delete context_management_resume_retry_attempts[String(newSessionId)];
+		setTimeout(() => { void context_management_attempt_resume_dispatch(newSessionId); }, 500);
 	} else if (!receiptAppended) {
 		msgbox("The conversation was archived, compacted, verified, and moved to a fresh session. Your work is preserved in Memory. Open the Memory panel to inspect the compacted continuity state.", "Context Maintenance Complete");
 	}
@@ -9048,18 +9218,9 @@ async function context_management_startup_recovery() {
 				const activeTask = restoredLedger.tasks.find(task => task && task.task_id === context_management_active_task_id);
 				context_management_pending_user_request = context_management_get_task_request(activeTask);
 			}
-			const catalogReady = await MCPToolCatalogRestoreForContinuation(sid);
-			if (!catalogReady.ok) {
-				console.error("[ACM] Startup continuation paused because the MCP catalog could not be restored:", catalogReady);
-				msgbox("A saved autonomous continuation was found, but the MCP catalog is empty or unavailable. The continuation remains queued. Refresh the Persistent MCP Tool Catalog and reload Lite. Details: " + String(catalogReady.error || "No tools were returned."), "MCP Catalog Recovery Required");
-				return;
-			}
-			await indexeddb_save(resumeKey, "", true);
-			setTimeout(() => {
-				context_management_internal_resume_dispatch = true;
-				try { submit_generation(resumePrompt); }
-				finally { context_management_internal_resume_dispatch = false; }
-			}, 500);
+			// The shared dispatcher retains the prompt until submit_generation's
+			// Promise settles and schedules retries if catalog restoration fails.
+			setTimeout(() => { void context_management_attempt_resume_dispatch(sid); }, 500);
 			return;
 		}
 
