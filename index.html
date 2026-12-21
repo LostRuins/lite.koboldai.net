@@ -4642,6 +4642,9 @@ Current version indicated by LITEVER below.
 		context_management_reserve_percent: 20,
 		context_management_show_summary: true,
 		context_management_summary_detail: "standard",
+		context_focus_mode: "disabled", //independent task-level context isolation; Kobold-owned persistence
+		context_focus_activation_threshold: 75,
+		context_focus_min_tasks: 3,
 		stream_write_retries: 3, //additional bounded retries for transient KoboldCpp response-stream writes
 		tts_mode: 0, //0 is off
 		xtts_voice: "female_calm",
@@ -7535,6 +7538,9 @@ var context_management_internal_resume_dispatch = false;
 var context_management_resume_dispatch_sessions = new Set();
 var context_management_resume_retry_timers = Object.create(null);
 var context_management_resume_retry_attempts = Object.create(null);
+var context_focus_last_status = null;
+var context_focus_refresh_in_progress = false;
+var context_focus_switch_in_progress = false;
 
 function context_management_continuity_key(sessionId) {
 	return "context_continuity_ledger_" + String(sessionId || context_management_get_session_id());
@@ -7695,10 +7701,14 @@ function context_management_record_user_request(requestText) {
 	context_management_last_request_capture = { task_id: taskId, text: request, at: nowMs, response_seen: false };
 	const now = new Date().toISOString();
 	const execution = context_management_parse_autonomous_budget(request);
+	const transcriptStartIndex = Array.isArray(gametext_arr) ? gametext_arr.length : null;
 	const task = {
 		task_id: taskId,
 		created_at: now,
 		updated_at: now,
+		transcript_session_id: sid,
+		transcript_start_index: Number.isInteger(transcriptStartIndex) ? transcriptStartIndex : null,
+		transcript_end_index: null,
 		task_state: execution ? "active_autonomous" : "unassessed",
 		request: {
 			representation: "verbatim",
@@ -7712,6 +7722,11 @@ function context_management_record_user_request(requestText) {
 	};
 	return context_management_queue_continuity_update(sid, async ledger => {
 		const previous = ledger.tasks.find(item => item.task_id === ledger.active_task_id);
+		if (previous && previous.task_id !== taskId && previous.transcript_session_id === sid && Number.isInteger(transcriptStartIndex)) {
+			const previousStart = Number(previous.transcript_start_index);
+			if (Number.isInteger(previousStart) && previousStart >= 0) previous.transcript_end_index = Math.max(previousStart, transcriptStartIndex - 1);
+			previous.updated_at = now;
+		}
 		if (previous && previous.task_id !== taskId && previous.execution && previous.execution.mode === "autonomous" && ["active", "paused_for_compaction"].includes(previous.execution.status)) {
 			previous.execution.status = "superseded";
 			previous.execution.active_started_at = "";
@@ -7773,6 +7788,10 @@ function context_management_record_task_event(kind, content, metadata) {
 		if (!task) throw new Error("Active task " + taskId + " is missing from the continuity ledger.");
 		if (!Array.isArray(task.events)) task.events = [];
 		task.events.push(event);
+		if (task.transcript_session_id === sid && Number.isInteger(task.transcript_start_index) && Array.isArray(gametext_arr)) {
+			const latestTranscriptIndex = gametext_arr.length - 1;
+			if (latestTranscriptIndex >= task.transcript_start_index) task.transcript_end_index = latestTranscriptIndex;
+		}
 		if (task.execution && task.execution.mode === "autonomous" && task.execution.status === "active") {
 			task.execution.last_activity_at = event.created_at;
 		}
@@ -7798,10 +7817,14 @@ async function context_management_get_continuity_ledger(sessionId) {
 		let taskId = context_management_active_task_id;
 		if (!taskId || ledger.tasks.some(task => task.task_id === taskId)) taskId = context_management_new_continuity_id("task");
 		context_management_active_task_id = taskId;
+		const pendingTranscriptIndex = Array.isArray(gametext_arr) ? gametext_arr.findIndex(entry => String(entry || "").includes(pending)) : -1;
 		ledger.tasks.push({
 			task_id: taskId,
 			created_at: new Date().toISOString(),
 			updated_at: new Date().toISOString(),
+			transcript_session_id: sid,
+			transcript_start_index: pendingTranscriptIndex >= 0 ? pendingTranscriptIndex : null,
+			transcript_end_index: pendingTranscriptIndex >= 0 && Array.isArray(gametext_arr) ? gametext_arr.length - 1 : null,
 			task_state: "unassessed",
 			request: { representation: "verbatim", content: pending, archive_ref: "conversation:" + ledger.conversation_id + ":task:" + taskId + ":request" },
 			response: null,
@@ -7846,11 +7869,12 @@ function context_management_base_url() {
 	return String(custom_kobold_endpoint || "").replace(/\/+$/, "") + "/api/extra/context-management";
 }
 
-async function context_management_request(method, route, payload = null, sessionId = null) {
+async function context_management_request(method, route, payload = null, sessionId = null, focusId = null) {
 	const url = apply_proxy_url(context_management_base_url() + "/" + route, true);
 	const headers = get_kobold_header();
 	const sid = sessionId || context_management_get_session_id();
 	if (sid) headers["X-KoboldCpp-Session-ID"] = sid;
+	if (focusId) headers["X-KoboldCpp-Focus-ID"] = String(focusId);
 	const options = { method: method, headers: headers, cache: "no-store" };
 	if (payload !== null) options.body = JSON.stringify(payload);
 	const response = await fetch(url, options);
@@ -7866,6 +7890,357 @@ async function context_management_request(method, route, payload = null, session
 		throw error;
 	}
 	return data;
+}
+
+// Context Focus is owned by KoboldCpp/Lite. The stable focus ID comes from
+// the continuity ledger's conversation_id and therefore survives session rollover.
+async function context_focus_get_stable_id(sessionId = null) {
+	const sid = String(sessionId || context_management_get_session_id());
+	const ledger = await context_management_load_continuity_ledger(sid);
+	const focusId = String(ledger.conversation_id || sid).trim();
+	if (!focusId) throw new Error("Context Focus has no stable conversation identifier.");
+	return focusId;
+}
+
+async function context_focus_request(method, route, payload = null, sessionId = null) {
+	const sid = String(sessionId || context_management_get_session_id());
+	const focusId = await context_focus_get_stable_id(sid);
+	return context_management_request(method, "focus/" + route, payload, sid, focusId);
+}
+
+function context_focus_get_config() {
+	const mode = ["disabled", "automatic", "always"].includes(String(localsettings.context_focus_mode || "disabled"))
+		? String(localsettings.context_focus_mode || "disabled") : "disabled";
+	const threshold = Math.max(50, Math.min(90, Math.floor(Number(localsettings.context_focus_activation_threshold) || 75)));
+	const minTasks = Math.max(2, Math.min(32, Math.floor(Number(localsettings.context_focus_min_tasks) || 3)));
+	return { mode: mode, activation_threshold_percent: threshold, min_tasks: minTasks };
+}
+
+async function context_focus_sync_settings() {
+	if (!context_management_backend_available() || !context_management_supported) return null;
+	const result = await context_focus_request("POST", "configure", context_focus_get_config());
+	context_focus_last_status = result;
+	context_focus_render_status(result);
+	return result;
+}
+
+function context_focus_render_status(status) {
+	context_focus_last_status = status && typeof status === "object" ? status : null;
+	const info = document.getElementById("context_focus_status");
+	const select = document.getElementById("context_focus_task_select");
+	const restore = document.getElementById("context_focus_restore_task");
+	const refresh = document.getElementById("context_focus_refresh_tasks");
+	const shared = document.getElementById("context_focus_restore_shared");
+	const supported = !!(context_management_backend_available() && context_management_supported);
+	if (info) {
+		if (!supported) info.textContent = "Requires a connected KoboldCpp server with Automatic Context Management support. Task storage is local to KoboldCpp and independent of ContextVault.";
+		else if (!status) info.textContent = "Context Focus status has not been loaded.";
+		else info.textContent = "Mode: " + String(status.mode || "disabled") + " | Active task: " + (status.active_task_id || "none") + " | Offloaded tasks: " + Number(status.offloaded_count || 0) + ". Snapshots are stored in KoboldCpp-owned SQLite.";
+	}
+	if (select) select.disabled = !supported || !status || !Array.isArray(status.tasks) || status.tasks.length === 0 || context_focus_switch_in_progress;
+	if (restore) restore.disabled = !supported || !select || !select.value || context_focus_switch_in_progress;
+	if (refresh) refresh.disabled = !supported || context_focus_refresh_in_progress;
+	if (shared) shared.disabled = !supported || context_focus_switch_in_progress;
+	if (select && status && Array.isArray(status.tasks)) {
+		const previous = select.value;
+		select.innerHTML = "";
+		const placeholder = document.createElement("option");
+		placeholder.value = "";
+		placeholder.textContent = status.tasks.length ? "Select an offloaded task…" : "No offloaded tasks";
+		select.appendChild(placeholder);
+		status.tasks.filter(task => task && task.state !== "active").forEach(task => {
+			const option = document.createElement("option");
+			option.value = String(task.task_id || "");
+			option.textContent = String(task.objective || task.task_id || "Untitled task").slice(0, 120) + " [" + String(task.state || "offloaded") + "]";
+			select.appendChild(option);
+		});
+		if (previous && Array.from(select.options).some(option => option.value === previous)) select.value = previous;
+	}
+	if (restore) restore.disabled = !supported || !select || !select.value || context_focus_switch_in_progress;
+}
+
+async function context_focus_refresh_tasks() {
+	if (context_focus_refresh_in_progress) return null;
+	context_focus_refresh_in_progress = true;
+	context_focus_render_status(context_focus_last_status || {});
+	try {
+		const status = await context_focus_request("GET", "status");
+		context_focus_render_status(status);
+		return status;
+	} catch (error) {
+		context_focus_render_status(null);
+		const info = document.getElementById("context_focus_status");
+		if (info) info.textContent = "Context Focus status unavailable: " + String(error.message || error);
+		return null;
+	} finally {
+		context_focus_refresh_in_progress = false;
+		context_focus_render_status(context_focus_last_status);
+	}
+}
+
+function context_focus_transcript_snapshot(task, sessionId) {
+	const rawStart = task && task.transcript_start_index;
+	const rawEnd = task && task.transcript_end_index;
+	const start = rawStart == null ? NaN : Number(rawStart);
+	const end = rawEnd == null ? NaN : Number(rawEnd);
+	if (!Number.isInteger(start) || start < 0 || !Array.isArray(gametext_arr)) return [];
+	const safeEnd = Number.isInteger(end) && end >= start ? Math.min(end, gametext_arr.length - 1) : gametext_arr.length - 1;
+	if (String(task.transcript_session_id || sessionId) !== String(sessionId)) return [];
+	const output = [];
+	for (let index = start; index <= safeEnd; index++) {
+		const content = String(gametext_arr[index] == null ? "" : gametext_arr[index]);
+		if (content.trim()) output.push({ index: index, content: content });
+	}
+	return output;
+}
+
+async function context_focus_prepare_snapshot(snapshot) {
+	const config = context_focus_get_config();
+	if (!snapshot || !snapshot.continuity_ledger || config.mode === "disabled") return null;
+	const sourceLedger = snapshot.continuity_ledger;
+	const tasks = Array.isArray(sourceLedger.tasks) ? sourceLedger.tasks : [];
+	const previousOffloaded = Array.isArray(sourceLedger.offloaded_tasks) ? sourceLedger.offloaded_tasks.filter(item => item && item.task_id) : [];
+	const previousFocus = sourceLedger.context_focus && typeof sourceLedger.context_focus === "object" ? sourceLedger.context_focus : {};
+	const priorIds = new Set(previousOffloaded.map(item => String(item.task_id)));
+	const knownTaskCount = new Set(tasks.map(task => task && String(task.task_id || "")).filter(Boolean).concat(Array.from(priorIds))).size;
+	const alreadyFocused = previousFocus.enabled === true && priorIds.size > 0;
+	const minTasks = config.min_tasks;
+	if (!tasks.length || knownTaskCount < (config.mode === "always" ? 2 : minTasks)) {
+		if (!alreadyFocused) return null;
+	}
+	let utilization = context_management_last_status ? Number(context_management_last_status.utilization_percent) : NaN;
+	if (!Number.isFinite(utilization)) {
+		try {
+			const status = await context_management_request("GET", "status", null, snapshot.session_id);
+			context_management_last_status = status;
+			utilization = Number(status.utilization_percent);
+		} catch (e) { utilization = 0; }
+	}
+	let previousCostly = false;
+	try {
+		const previous = await indexeddb_load("context_focus_last_compaction_metrics_" + String(sourceLedger.conversation_id || snapshot.session_id), null);
+		const telemetry = previous && typeof previous === "object" ? previous : {};
+		previousCostly = Number(telemetry.generation_calls || 0) >= 30 || Number(telemetry.generation_elapsed_ms || 0) >= 300000 ||
+			Number(telemetry.output_cap_events || 0) >= 2 || Number(telemetry.subdivided_calls || 0) >= 5;
+	} catch (e) {}
+	const shouldActivate = alreadyFocused || (config.mode === "always" ? knownTaskCount >= 2 : (knownTaskCount >= minTasks && (utilization >= config.activation_threshold_percent || previousCostly)));
+	if (!shouldActivate) return null;
+	const oldSessionId = String(snapshot.session_id || "");
+	// Keep the backend-owned policy in sync even after a server restart. This is
+	// a local Kobold endpoint; no ContextVault/MCP call participates in activation.
+	await context_focus_request("POST", "configure", config, oldSessionId);
+	const activeId = String(sourceLedger.active_task_id || context_management_active_task_id || "");
+	const activeTask = tasks.find(task => task && task.task_id === activeId) || tasks[tasks.length - 1];
+	if (!activeTask || !activeTask.task_id) return null;
+	const focusId = String(sourceLedger.conversation_id || snapshot.session_id);
+	const manifestById = new Map();
+	const offloadedRanges = [];
+	const liveTaskCopy = task => JSON.parse(JSON.stringify(task));
+	// Verify every previously offloaded task before pruning anything else. This
+	// preserves the manifest across repeated rolling sessions and fails open if
+	// a previously stored snapshot is missing or has been modified.
+	const storedStatus = await context_focus_request("GET", "status", null, oldSessionId);
+	const storedTasks = Array.isArray(storedStatus && storedStatus.tasks) ? storedStatus.tasks : [];
+	for (const oldItem of previousOffloaded) {
+		const taskId = String(oldItem.task_id || "");
+		if (!taskId || taskId === activeTask.task_id) continue;
+		const stored = await context_focus_request("GET", "tasks/" + encodeURIComponent(taskId), null, oldSessionId);
+		if (!stored || !stored.snapshot || !/^[a-f0-9]{64}$/i.test(String(stored.sha256 || "")) || String(stored.sha256).toLowerCase() !== String(oldItem.sha256 || "").toLowerCase()) {
+			throw new Error("Previously offloaded Context Focus task failed read-back verification: " + taskId);
+		}
+		manifestById.set(taskId, Object.assign({}, oldItem, { state: "offloaded" }));
+	}
+	// Include durable offloaded records not present in the compacted ledger
+	// manifest (for example, tasks saved by a manual switch before compaction).
+	for (const item of storedTasks) {
+		if (!item || item.state !== "offloaded" || !item.task_id || item.task_id === activeTask.task_id || manifestById.has(String(item.task_id))) continue;
+		const stored = await context_focus_request("GET", "tasks/" + encodeURIComponent(String(item.task_id)), null, oldSessionId);
+		if (!stored || !stored.snapshot || String(stored.sha256 || "").toLowerCase() !== String(item.sha256 || "").toLowerCase()) {
+			throw new Error("An offloaded Context Focus task could not be verified: " + String(item.task_id));
+		}
+		manifestById.set(String(item.task_id), { task_id: String(item.task_id), state: "offloaded", objective: String(item.objective || item.task_id).slice(0, 240), sha256: item.sha256, ref: "context-focus://" + focusId + "/" + item.task_id, transcript_count: Number(item.transcript_count || 0) });
+	}
+	for (const task of tasks) {
+		if (!task || !task.task_id || task.task_id === activeTask.task_id) continue;
+		const transcript = context_focus_transcript_snapshot(task, oldSessionId);
+		const payload = {
+			schema_version: 1, kind: "context_focus_task_snapshot", task: liveTaskCopy(task),
+			transcript_messages: transcript, transcript_session_id: oldSessionId,
+			stored_at: new Date().toISOString(), source_archive_ref: "conversation:" + focusId
+		};
+		const saved = await context_focus_request("POST", "offload", { task_id: task.task_id, snapshot: payload, state: "offloaded" }, oldSessionId);
+		if (!saved || !/^[a-f0-9]{64}$/i.test(String(saved.sha256 || ""))) throw new Error("Context Focus did not verify the offloaded task snapshot for " + task.task_id);
+		const item = { task_id: task.task_id, state: "offloaded", objective: String(saved.objective || context_management_get_task_request(task)).slice(0, 240), sha256: saved.sha256, ref: saved.ref, transcript_count: transcript.length };
+		manifestById.set(String(task.task_id), item);
+		const start = Number(task.transcript_start_index);
+		if (transcript.length && String(task.transcript_session_id || oldSessionId) === oldSessionId && Number.isInteger(start) && start >= 0) offloadedRanges.push([start, start + transcript.length - 1]);
+	}
+	// Persist the former cross-task memory as a recoverable, Kobold-owned artifact.
+	// Keep a short pointer in the compacted prompt rather than silently losing it.
+	let sharedMemoryRef = String(previousFocus.shared_memory_ref || "");
+	let sharedMemoryTaskId = String(previousFocus.shared_memory_task_id || "__shared_memory_current");
+	if (String(current_memory || "").trim()) {
+		const sharedPayload = { schema_version: 1, kind: "context_focus_shared_memory", content: String(current_memory), stored_at: new Date().toISOString(), source_archive_ref: "conversation:" + focusId };
+		const savedMemory = await context_focus_request("POST", "offload", { task_id: sharedMemoryTaskId, snapshot: sharedPayload, state: "legacy_archive" }, oldSessionId);
+		if (!savedMemory || !/^[a-f0-9]{64}$/i.test(String(savedMemory.sha256 || ""))) throw new Error("Context Focus shared-memory artifact failed verification.");
+		sharedMemoryRef = String(savedMemory.ref || "");
+	}
+	// Save every transcript message not belonging to the active task as a
+	// lossless legacy archive before excluding it from the model snapshot.
+	const activeStartRaw = activeTask.transcript_start_index;
+	const activeEndRaw = activeTask.transcript_end_index == null ? NaN : Number(activeTask.transcript_end_index);
+	let activeStart = activeStartRaw == null ? NaN : Number(activeStartRaw);
+	let activeRangeKnown = String(activeTask.transcript_session_id || oldSessionId) === oldSessionId && Number.isInteger(activeStart) && activeStart >= 0;
+	if (!activeRangeKnown && Array.isArray(gametext_arr)) {
+		const activeRequestText = context_management_get_task_request(activeTask);
+		if (activeRequestText.length >= 8) {
+			const inferredIndex = gametext_arr.findIndex(entry => String(entry || "").includes(activeRequestText));
+			if (inferredIndex >= 0) {
+				activeStart = inferredIndex;
+				activeRangeKnown = true;
+				console.info("[Context Focus] Inferred the active task's transcript boundary from its verbatim request.", { task_id: activeTask.task_id, start_index: inferredIndex });
+			}
+		}
+	}
+	let activeEnd = Number.isInteger(activeEndRaw) && activeEndRaw >= activeStart ? Math.min(activeEndRaw, (gametext_arr || []).length - 1) : (gametext_arr || []).length - 1;
+	let activeMessages = [];
+	if (activeRangeKnown && Array.isArray(gametext_arr)) {
+		for (let index = activeStart; index <= activeEnd; index++) {
+			const content = String(gametext_arr[index] == null ? "" : gametext_arr[index]);
+			if (content.trim()) activeMessages.push({ index: index, content: content });
+		}
+	}
+	let transcriptFiltered = false;
+	let focusedMessages = Array.isArray(snapshot.messages) ? snapshot.messages.slice() : [];
+	if (activeRangeKnown && Array.isArray(gametext_arr)) {
+		const activeIndexSet = new Set(activeMessages.map(item => item.index));
+		const offloadedTaskIndexes = new Set();
+		offloadedRanges.forEach(range => { for (let index = range[0]; index <= range[1]; index++) offloadedTaskIndexes.add(index); });
+		const inactiveMessages = [];
+		gametext_arr.forEach((entry, index) => {
+			if (activeIndexSet.has(index) || offloadedTaskIndexes.has(index)) return;
+			const content = String(entry == null ? "" : entry);
+			if (content.trim()) inactiveMessages.push({ index: index, content: content });
+		});
+		if (inactiveMessages.length) {
+			const archived = await context_focus_request("POST", "offload", {
+				task_id: "__transcript_archive_" + oldSessionId.replace(/[^A-Za-z0-9_.:-]/g, "_").slice(0, 80),
+				snapshot: { schema_version: 1, kind: "context_focus_transcript_archive", transcript_session_id: oldSessionId, messages: inactiveMessages, stored_at: new Date().toISOString() },
+				state: "legacy_archive"
+			}, oldSessionId);
+			if (!archived || !/^[a-f0-9]{64}$/i.test(String(archived.sha256 || ""))) throw new Error("Unassigned transcript archive failed verification; Context Focus will not filter conversation history.");
+		}
+		const keepIndexes = new Set(activeMessages.map(item => item.index));
+		focusedMessages = focusedMessages.filter(message => message.role !== "conversation_entry" || keepIndexes.has(Number(message.index)));
+		transcriptFiltered = true;
+	}
+	const activeSnapshotTask = liveTaskCopy(activeTask);
+	activeSnapshotTask.transcript_session_id = oldSessionId;
+	if (activeRangeKnown) {
+		activeSnapshotTask.transcript_start_index = activeStart;
+		activeSnapshotTask.transcript_end_index = activeEnd;
+	}
+	const manifest = Array.from(manifestById.values()).filter(item => item.task_id !== activeTask.task_id);
+	const focusedLedger = JSON.parse(JSON.stringify(sourceLedger));
+	focusedLedger.tasks = [activeSnapshotTask];
+	focusedLedger.active_task_id = activeTask.task_id;
+	focusedLedger.offloaded_tasks = manifest;
+	focusedLedger.context_focus = {
+		enabled: true, mode: config.mode, active_task_id: activeTask.task_id,
+		shared_memory_ref: sharedMemoryRef, shared_memory_task_id: sharedMemoryTaskId,
+		instruction: "Only the active task is materialized in detailed context. Other task snapshots are preserved in KoboldCpp-owned storage."
+	};
+	if (sharedMemoryRef) {
+		focusedMessages = focusedMessages.map(message => message.role === "persistent_memory"
+			? Object.assign({}, message, { content: "[Context Focus] Previous cross-task memory was safely offloaded to KoboldCpp-owned storage. Reference: " + sharedMemoryRef + ". Other tasks can be restored in Lite Settings > Context Focus. Do not assume their detailed contents are present in this active task context." })
+			: message);
+	}
+	const focusManifest = {
+		enabled: true, mode: config.mode, focus_id: focusId, active_task_id: activeTask.task_id,
+		activation_reason: alreadyFocused ? "existing_focus_continuation" : (config.mode === "always" ? "always_enabled" : (utilization >= config.activation_threshold_percent ? "context_pressure" : "previous_compaction_cost")),
+		context_utilization_percent: Number.isFinite(utilization) ? utilization : null,
+		known_task_count: knownTaskCount, inactive_task_count: manifest.length, offloaded_tasks: manifest,
+		shared_memory_ref: sharedMemoryRef, shared_memory_task_id: sharedMemoryTaskId, transcript_filtered: transcriptFiltered,
+		active_transcript_entries: activeMessages.length,
+		instruction: "Only the active task is materialized in detailed context. Other task snapshots and previous shared memory are preserved in KoboldCpp-owned storage. Do not invent their contents. The user can restore a task from Lite Settings > Context Focus."
+	};
+	// Update the authoritative task manifest before mutating the snapshot. If
+	// this request fails, the caller can safely continue with the untouched
+	// full-history snapshot; any extra stored records are harmless/reusable.
+	await context_focus_request("POST", "manifest", { tasks: manifest, active_task_id: activeTask.task_id }, oldSessionId);
+	// Commit the focused view only after every offload, read-back hash and
+	// manifest write has succeeded. The live transcript/ledger remain untouched.
+	snapshot.messages = focusedMessages;
+	snapshot.continuity_ledger = focusedLedger;
+	snapshot.metadata = Object.assign({}, snapshot.metadata || {}, { context_focus_manifest: focusManifest });
+	console.info("[Context Focus] Activated for compaction:", { focus_id: focusId, active_task_id: activeTask.task_id, offloaded_tasks: manifest.length, transcript_filtered: transcriptFiltered, active_transcript_entries: activeMessages.length, shared_memory_offloaded: !!sharedMemoryRef });
+	return focusManifest;
+}
+
+async function context_focus_restore_task_ui() {
+	if (context_focus_switch_in_progress) return;
+	const select = document.getElementById("context_focus_task_select");
+	const targetId = String(select && select.value || "").trim();
+	if (!targetId) { msgbox("Select an offloaded task first.", "Context Focus"); return; }
+	context_focus_switch_in_progress = true;
+	context_focus_render_status(context_focus_last_status);
+	try {
+		const sid = context_management_get_session_id();
+		const ledger = await context_management_get_continuity_ledger(sid);
+		const currentId = String(ledger.active_task_id || context_management_active_task_id || "");
+		let currentSnapshot = null;
+		if (currentId) {
+			const currentTask = ledger.tasks.find(task => task && task.task_id === currentId);
+			if (currentTask) currentSnapshot = { task_id: currentId, task: currentTask, task_memory: String(current_memory || ""), transcript_messages: (gametext_arr || []).map((content, index) => ({ index: index, content: String(content == null ? "" : content) })).filter(item => item.content.trim()), transcript_session_id: sid, saved_at: new Date().toISOString() };
+		}
+		const switched = await context_focus_request("POST", "switch", { target_task_id: targetId, current_task_snapshot: currentSnapshot }, sid);
+		if (!switched || switched.status !== "activated" || !switched.snapshot || !switched.snapshot.task) throw new Error("Backend did not return a verified task snapshot.");
+		const target = switched.snapshot;
+		const restoredTranscript = Array.isArray(target.transcript_messages) ? target.transcript_messages : [];
+		target.task.transcript_session_id = sid;
+		target.task.transcript_start_index = 0;
+		target.task.transcript_end_index = Math.max(-1, restoredTranscript.length - 1);
+		const newLedger = JSON.parse(JSON.stringify(ledger));
+		newLedger.tasks = [target.task];
+		newLedger.active_task_id = target.task.task_id;
+		context_management_active_task_id = target.task.task_id;
+		const refreshedBackendStatus = await context_focus_request("GET", "status", null, sid);
+		newLedger.offloaded_tasks = (refreshedBackendStatus.tasks || []).filter(item => item.state === "offloaded");
+		newLedger.context_focus = Object.assign({}, newLedger.context_focus || {}, { enabled: true, active_task_id: target.task.task_id });
+		await context_focus_request("POST", "manifest", { tasks: newLedger.offloaded_tasks, active_task_id: target.task.task_id }, sid);
+		await context_management_save_continuity_ledger(sid, newLedger);
+		if (!Array.isArray(gametext_arr)) gametext_arr = [];
+		gametext_arr.splice(0, gametext_arr.length);
+		if (restoredTranscript.length) restoredTranscript.forEach(item => gametext_arr.push(String(item.content || "")));
+		current_memory = String(target.task_memory || "").trim() || ("[Context Focus active task: " + target.task.task_id + "]\n" + context_management_get_task_request(target.task) + "\n\nOnly this task is active in detailed context. Other tasks are safely stored in KoboldCpp-owned Context Focus storage. Restore another task through Lite Settings > Context Focus.");
+		const memoryBox = document.getElementById("memorytext");
+		if (memoryBox) memoryBox.value = current_memory;
+		render_gametext(true);
+		update_for_sidepanel();
+		await context_focus_refresh_tasks();
+		msgbox("Activated task " + target.task.task_id + ". The previous active task was saved before switching.", "Context Focus");
+	} catch (error) {
+		msgbox("Task switch failed safely: " + String(error.message || error), "Context Focus");
+	} finally {
+		context_focus_switch_in_progress = false;
+		context_focus_render_status(context_focus_last_status);
+	}
+}
+
+async function context_focus_restore_shared_memory_ui() {
+	try {
+		const sid = context_management_get_session_id();
+		const ledger = await context_management_get_continuity_ledger(sid);
+		const taskId = String(ledger.context_focus && ledger.context_focus.shared_memory_task_id || "").trim();
+		if (!taskId) throw new Error("No shared-memory reference is recorded in the current Context Focus manifest.");
+		const result = await context_focus_request("GET", "tasks/" + encodeURIComponent(taskId), null, sid);
+		const snapshot = result && result.snapshot;
+		if (!snapshot || snapshot.kind !== "context_focus_shared_memory") throw new Error("No saved shared-memory artifact was found.");
+		current_memory = String(snapshot.content || "");
+		const memoryBox = document.getElementById("memorytext");
+		if (memoryBox) memoryBox.value = current_memory;
+		msgbox("Previously offloaded shared memory has been restored to the Memory field. It has not been merged into the active task automatically.", "Context Focus");
+	} catch (error) { msgbox("Shared memory could not be restored: " + String(error.message || error), "Context Focus"); }
 }
 
 function context_management_render_artifact_policy(policy) {
@@ -8306,7 +8681,7 @@ async function context_management_build_snapshot() {
 	if (alt_gametext_branches && alt_gametext_branches.length) {
 		messages.push({ role: "alternative_conversation_branches", content: JSON.stringify(alt_gametext_branches) });
 	}
-	return {
+	const snapshot = {
 		schema_version: 1,
 		lite_version: LITEVER,
 		session_id: context_management_get_session_id(),
@@ -8320,9 +8695,15 @@ async function context_management_build_snapshot() {
 			pending_user_request: context_management_pending_user_request,
 			active_task_id: context_management_active_task_id
 		},
-		continuity_ledger: continuityLedger,
+		continuity_ledger: JSON.parse(JSON.stringify(continuityLedger)),
 		messages: messages
 	};
+	// Context Focus only alters this compaction snapshot. The live transcript and
+	// IndexedDB continuity ledger remain unchanged until durable offload succeeds.
+	// It is optional: a focus-store outage must not prevent ordinary safe compaction.
+	try { await context_focus_prepare_snapshot(snapshot); }
+	catch (focusError) { console.error("[Context Focus] Offload was not fully verified; retaining the complete ordinary compaction snapshot:", focusError); }
+	return snapshot;
 }
 
 function context_management_receipt_item_text(items, limit) {
@@ -8347,6 +8728,10 @@ function context_management_build_compaction_receipt(meta, checkpointState) {
 		" | REDUCE levels: " + String(metadata.reduce_levels == null ? "not reported" : metadata.reduce_levels));
 	if (recovery.total_reused != null || recovery.total_generated != null) {
 		lines.push("Recovery artifacts: " + String(recovery.total_reused || 0) + " reused, " + String(recovery.total_generated || 0) + " newly generated.");
+	}
+	const focusManifest = checkpointState.context_focus_manifest && typeof checkpointState.context_focus_manifest === "object" ? checkpointState.context_focus_manifest : null;
+	if (focusManifest && focusManifest.enabled) {
+		lines.push("Context Focus is active. Detailed context contains task " + String(focusManifest.active_task_id || "") + "; " + Number(focusManifest.inactive_task_count || 0) + " other task snapshots were durably offloaded to KoboldCpp-owned storage. Restore another task through Lite Settings > Context Focus. ContextVault is not required.");
 	}
 	if (meta && meta.autonomous_task && Number(meta.autonomous_task.remaining_seconds) > 0) {
 		lines.push("Autonomous task " + String(meta.autonomous_task.task_id || "") + " paused safely for rollover; remaining work budget: " + context_management_format_duration(meta.autonomous_task.remaining_seconds) + ". It will be resumed automatically.");
@@ -8565,6 +8950,11 @@ async function context_management_apply_rollover(meta, checkpointState) {
 	const newSessionId = meta.new_session_id;
 	if (checkpointState.continuity_ledger) {
 		const ledger = checkpointState.continuity_ledger;
+		const focusManifest = checkpointState.context_focus_manifest && typeof checkpointState.context_focus_manifest === "object" ? checkpointState.context_focus_manifest : null;
+		if (focusManifest && focusManifest.enabled) {
+			ledger.offloaded_tasks = Array.isArray(focusManifest.offloaded_tasks) ? focusManifest.offloaded_tasks : [];
+			ledger.context_focus = { enabled: true, active_task_id: String(focusManifest.active_task_id || ledger.active_task_id || ""), shared_memory_ref: String(focusManifest.shared_memory_ref || ""), shared_memory_task_id: String(focusManifest.shared_memory_task_id || ""), instruction: String(focusManifest.instruction || "") };
+		}
 		const autonomous = meta.autonomous_task && typeof meta.autonomous_task === "object" ? meta.autonomous_task : null;
 		if (autonomous && Array.isArray(ledger.tasks)) {
 			const activeTask = ledger.tasks.find(item => item && item.task_id === autonomous.task_id);
@@ -8585,8 +8975,21 @@ async function context_management_apply_rollover(meta, checkpointState) {
 				ledger.active_task_id = activeTask.task_id;
 			}
 		}
+		if (Array.isArray(ledger.tasks)) {
+			const activeAfterRollover = ledger.tasks.find(item => item && item.task_id === ledger.active_task_id);
+			if (activeAfterRollover) {
+				activeAfterRollover.transcript_session_id = newSessionId;
+				activeAfterRollover.transcript_start_index = 0;
+				activeAfterRollover.transcript_end_index = 0;
+			}
+		}
 		await context_management_save_continuity_ledger(newSessionId, ledger);
 		context_management_active_task_id = String(ledger.active_task_id || "");
+		try {
+			const metrics = checkpointState.compaction_metadata && checkpointState.compaction_metadata.generation_telemetry || {};
+			await indexeddb_save("context_focus_last_compaction_metrics_" + String(ledger.conversation_id || newSessionId), metrics, true);
+		} catch (focusMetricError) { console.warn("[Context Focus] Could not persist prior compaction metrics:", focusMetricError); }
+
 	}
 	if (meta.resume_required) {
 		// Carry the exact active task into the new session before resetting the old one.
@@ -23203,7 +23606,12 @@ function MCPToolCatalogStatus() {
 		document.getElementById("context_management_reserve_percent").value = localsettings.context_management_reserve_percent || 20;
 		document.getElementById("context_management_show_summary").checked = localsettings.context_management_show_summary !== false;
 		document.getElementById("context_management_summary_detail").value = ["brief", "standard", "detailed"].includes(String(localsettings.context_management_summary_detail || "standard")) ? String(localsettings.context_management_summary_detail || "standard") : "standard";
+		const focusMode = document.getElementById("context_focus_mode");
+		const focusThreshold = document.getElementById("context_focus_activation_threshold");
+		if (focusMode) focusMode.value = ["disabled", "automatic", "always"].includes(String(localsettings.context_focus_mode || "disabled")) ? String(localsettings.context_focus_mode || "disabled") : "disabled";
+		if (focusThreshold) focusThreshold.value = String(Math.max(50, Math.min(90, Number(localsettings.context_focus_activation_threshold) || 75)));
 		void context_management_load_artifact_policy();
+		if (context_management_backend_available()) void context_focus_refresh_tasks();
 		const savedStreamWriteRetries = Number(localsettings.stream_write_retries);
 		document.getElementById("stream_write_retries").value = Number.isInteger(savedStreamWriteRetries) && savedStreamWriteRetries >= 0 && savedStreamWriteRetries <= 10 ? savedStreamWriteRetries : 3;
 		document.getElementById("invert_colors").checked = localsettings.invert_colors;
@@ -24207,6 +24615,15 @@ function MCPToolCatalogStatus() {
 		localsettings.context_management_reserve_percent = cmReserve;
 		localsettings.context_management_show_summary = document.getElementById("context_management_show_summary").checked ? true : false;
 		localsettings.context_management_summary_detail = ["brief", "standard", "detailed"].includes(document.getElementById("context_management_summary_detail").value) ? document.getElementById("context_management_summary_detail").value : "standard";
+		const focusModeRaw = document.getElementById("context_focus_mode").value;
+		const focusThreshold = parseInt(document.getElementById("context_focus_activation_threshold").value, 10);
+		if (!["disabled", "automatic", "always"].includes(focusModeRaw) || !Number.isInteger(focusThreshold) || focusThreshold < 50 || focusThreshold > 90) {
+			msgbox("Context Focus mode must be Disabled, Automatic or Always, and its activation threshold must be 50–90%.", "Invalid Settings");
+			return;
+		}
+		localsettings.context_focus_mode = focusModeRaw;
+		localsettings.context_focus_activation_threshold = focusThreshold;
+		localsettings.context_focus_min_tasks = 3;
 		if (!/^\d+$/.test(streamWriteRetriesRaw) || !Number.isInteger(streamWriteRetries) || streamWriteRetries < 0 || streamWriteRetries > 10) {
 			msgbox("Stream-write retries must be a whole number from 0 to 10.", "Invalid Settings");
 			return;
@@ -24221,6 +24638,11 @@ function MCPToolCatalogStatus() {
 					context_management_stop_status_poll();
 				}
 			}).catch(error => console.warn("Context-management settings were not synchronized:", error));
+			context_focus_sync_settings().catch(error => {
+				console.warn("Context Focus settings could not be synchronized:", error);
+				const info = document.getElementById("context_focus_status");
+				if (info) info.textContent = "Settings are saved locally; backend Context Focus status unavailable: " + String(error.message || error);
+			});
 		}
 		const catalogMaxTools = parseInt(document.getElementById("mcp_tool_catalog_max_exposed_tools").value, 10);
 		const catalogMaxSchemaChars = parseInt(document.getElementById("mcp_tool_catalog_max_schema_chars").value, 10);
@@ -40128,6 +40550,38 @@ function MCPToolCatalogStatus() {
 				<option value="detailed">Detailed</option>
 			</select>
 		</div>
+		<h3>Context Focus</h3>
+		<div class="settinglabel">
+			<div class="justifyleft">Context Focus mode <span class="helpicon">?<span class="helptext">Disabled preserves the normal full-context behavior. Automatic offloads inactive task snapshots when several tasks are present and context pressure or previous compaction cost is high. Always keeps one task's detailed transcript active once at least two tasks exist. Task state is stored in KoboldCpp-owned SQLite, independently of ContextVault.</span></span></div>
+			<select title="Context Focus Mode" id="context_focus_mode" class="form-control push-right" style="max-width:190px">
+				<option value="disabled">Disabled</option>
+				<option value="automatic">Automatic</option>
+				<option value="always">Always (one task)</option>
+			</select>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">Automatic activation threshold (%) <span class="helpicon">?<span class="helptext">Automatic mode requires at least three tasks and activates at this context utilization threshold, or when the previous compaction was unusually expensive. Default: 75%.</span></span></div>
+			<input title="Context Focus Activation Threshold" type="number" id="context_focus_activation_threshold" class="form-control push-right" min="50" max="90" step="1" style="max-width:90px">
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft" id="context_focus_status">Context Focus is disabled. Task storage is owned by KoboldCpp and does not depend on ContextVault.</div>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">Offloaded task</div>
+			<select title="Offloaded Context Focus Task" id="context_focus_task_select" class="form-control push-right" style="max-width:300px" onchange="document.getElementById('context_focus_restore_task').disabled=!this.value"><option value="">No offloaded tasks</option></select>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">Restore an offloaded task into active context</div>
+			<div class="push-right" style="display:flex;gap:6px;flex-wrap:wrap">
+				<button type="button" id="context_focus_refresh_tasks" class="btn btn-primary" onclick="context_focus_refresh_tasks()">Refresh tasks</button>
+				<button type="button" id="context_focus_restore_task" class="btn btn-primary" onclick="context_focus_restore_task_ui()">Restore task</button>
+			</div>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">Restore previously offloaded shared memory separately</div>
+			<button type="button" id="context_focus_restore_shared" class="btn btn-primary push-right" onclick="context_focus_restore_shared_memory_ui()">Restore shared memory</button>
+		</div>
+		<div class="settinglabel"><div class="justifyleft">Context Focus offloads inactive task snapshots and non-active transcript history only after durable verification. The full conversation archive remains unchanged. Unclassified history is preserved in an independently recoverable transcript archive.</div></div>
 		<h3>Server-wide compaction artifact lifecycle</h3>
 		<div class="settinglabel">
 			<div class="justifyleft">Age threshold before artifacts become stale (days) <span class="helpicon">?<span class="helptext">Global setting stored on the KoboldCpp server and shared by all Lite sessions/projects. Minimum: 1 day. Default: 30 days. The 24-hour minimum is also enforced by the backend.</span></span></div>
