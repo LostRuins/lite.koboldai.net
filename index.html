@@ -7543,6 +7543,7 @@ var context_management_continuity_cache = null;
 var context_management_continuity_session_id = "";
 var context_management_continuity_write = Promise.resolve();
 var context_management_continuity_failure = null;
+var context_management_request_capture_promise = Promise.resolve();
 var context_management_active_task_id = "";
 var context_management_last_request_capture = { task_id: "", text: "", at: 0, response_seen: false };
 var context_management_internal_resume_dispatch = false;
@@ -7552,6 +7553,12 @@ var context_management_resume_retry_attempts = Object.create(null);
 var context_focus_last_status = null;
 var context_focus_refresh_in_progress = false;
 var context_focus_switch_in_progress = false;
+// Automatic Context Focus is evaluated independently of compaction. Once its
+// threshold is reached, completed source-retrieval results are durably offloaded
+// before Lite submits the next model continuation.
+var context_focus_activation_pending = false;
+var context_focus_activation_reason = "";
+var context_focus_step_offloads_in_progress = new Set();
 
 function context_management_continuity_key(sessionId) {
 	return "context_continuity_ledger_" + String(sessionId || context_management_get_session_id());
@@ -7736,6 +7743,9 @@ function context_management_record_user_request(requestText) {
 		if (previous && previous.task_id !== taskId && previous.transcript_session_id === sid && Number.isInteger(transcriptStartIndex)) {
 			const previousStart = Number(previous.transcript_start_index);
 			if (Number.isInteger(previousStart) && previousStart >= 0) previous.transcript_end_index = Math.max(previousStart, transcriptStartIndex - 1);
+			// A new explicit user request supersedes any unfinished ordinary task.
+			// Do not silently resume an older request after a later request replaces it.
+			if (!['completed', 'superseded'].includes(String(previous.task_state || ''))) previous.task_state = "superseded";
 			previous.updated_at = now;
 		}
 		if (previous && previous.task_id !== taskId && previous.execution && previous.execution.mode === "autonomous" && ["active", "paused_for_compaction"].includes(previous.execution.status)) {
@@ -7798,7 +7808,37 @@ function context_management_record_task_event(kind, content, metadata) {
 		const task = ledger.tasks.find(item => item.task_id === taskId);
 		if (!task) throw new Error("Active task " + taskId + " is missing from the continuity ledger.");
 		if (!Array.isArray(task.events)) task.events = [];
+		// Associate each captured event with the model-designated active work unit.
+		// This is semantic association from the task plan, not URL/file/type heuristics.
+		const activePlanSteps = task.plan && Array.isArray(task.plan.steps)
+			? task.plan.steps.filter(step => step && step.status === "in_progress") : [];
+		if (activePlanSteps.length === 1) {
+			event.step_id = String(activePlanSteps[0].step_id);
+			event.step_focus_artifact_id = String(activePlanSteps[0].focus_artifact_id || "");
+		}
 		task.events.push(event);
+		if (String(kind) === "assistant_response" && event.metadata.turn_complete === true) {
+			const planSteps = task.plan && Array.isArray(task.plan.steps) ? task.plan.steps : [];
+			const unfinishedPlanWork = planSteps.some(step => step && ["pending", "in_progress"].includes(String(step.status || "pending")));
+			if (unfinishedPlanWork) {
+				task.task_state = "in_progress";
+				delete task.completed_at;
+			} else {
+				task.task_state = "completed";
+				task.completed_at = event.created_at;
+			}
+		} else if (String(kind) === "tool_call" || String(kind) === "tool_result") {
+			// A tool call/result is authoritative evidence that the request still has
+			// an outstanding workflow step. Reopen a task if the assistant's prose
+			// response was conservatively/mistakenly marked complete before native
+			// tool-call markup was decoded. A later final assistant_response closes it.
+			if (!['superseded', 'cancelled'].includes(String(task.task_state || ''))) {
+				task.task_state = task.execution && task.execution.mode === "autonomous" ? "active_autonomous" : "in_progress";
+				delete task.completed_at;
+			}
+		} else if (String(kind) === "assistant_response") {
+			if (!['completed', 'superseded', 'cancelled'].includes(String(task.task_state || ''))) task.task_state = task.execution && task.execution.mode === "autonomous" ? "active_autonomous" : "in_progress";
+		}
 		if (task.transcript_session_id === sid && Number.isInteger(task.transcript_start_index) && Array.isArray(gametext_arr)) {
 			const latestTranscriptIndex = gametext_arr.length - 1;
 			if (latestTranscriptIndex >= task.transcript_start_index) task.transcript_end_index = latestTranscriptIndex;
@@ -7919,6 +7959,21 @@ async function context_focus_request(method, route, payload = null, sessionId = 
 	return context_management_request(method, "focus/" + route, payload, sid, focusId);
 }
 
+function context_focus_build_task_plan_resume_instruction(task) {
+	const plan = task && task.plan && typeof task.plan === "object" ? task.plan : null;
+	if (!plan || !Array.isArray(plan.steps) || !plan.steps.length) return "";
+	const active = plan.steps.filter(step => step && step.status === "in_progress");
+	const completed = plan.steps.filter(step => step && step.status === "completed");
+	const ready = plan.steps.filter(step => step && step.status === "pending" && (step.depends_on || []).every(dep => plan.steps.some(item => item && item.step_id === dep && item.status === "completed")));
+	const stateLines = plan.steps.map(step => {
+		const deps = Array.isArray(step.depends_on) && step.depends_on.length ? "; depends_on=" + step.depends_on.join(",") : "; independent";
+		const handoff = step.focus_ref ? "; focused_ref=" + step.focus_ref : (step.result_reference ? "; result_ref=" + step.result_reference : "");
+		const summary = step.result_summary ? "; handoff_summary=" + String(step.result_summary) : "";
+		return "- " + String(step.step_id) + " [" + String(step.status || "pending") + "] " + String(step.description || "") + deps + handoff + summary;
+	}).join("\n");
+	return "\n\nAPPLICATION-OWNED TASK PLAN RECOVERY: Reuse the previously persisted model-authored plan; do not recreate completed work or silently change its dependency graph. Execution mode: " + String(plan.execution_mode || "unknown") + ". Completed steps: " + completed.length + "; currently in progress: " + active.map(step => step.step_id).join(", ") + "; ready pending steps: " + ready.map(step => step.step_id).join(", ") + ".\nPersisted steps:\n" + stateLines + "\nResume the in_progress step first. If its last tool call has no matching tool result, treat execution outcome as uncertain and reconcile before repeating any potentially non-idempotent action. After completing the step, report its state through the local task-plan tool, then continue only with dependency-ready steps. Do not repeat completed steps; restore their detailed artifacts through Context Focus only when their saved summary/reference is insufficient.";
+}
+
 function context_focus_get_config() {
 	const mode = ["disabled", "automatic", "always"].includes(String(localsettings.context_focus_mode || "disabled"))
 		? String(localsettings.context_focus_mode || "disabled") : "disabled";
@@ -7989,6 +8044,398 @@ async function context_focus_refresh_tasks() {
 	}
 }
 
+function context_focus_note_context_status(status) {
+	const config = context_focus_get_config();
+	if (config.mode === "disabled") {
+		context_focus_activation_pending = false;
+		context_focus_activation_reason = "";
+		return false;
+	}
+	const utilization = Number(status && status.utilization_percent);
+	if (config.mode === "always") {
+		context_focus_activation_pending = true;
+		context_focus_activation_reason = "always_enabled";
+		return true;
+	}
+	if (Number.isFinite(utilization) && utilization >= config.activation_threshold_percent) {
+		context_focus_activation_pending = true;
+		context_focus_activation_reason = "context_pressure";
+		console.info("[Context Focus] Automatic activation threshold reached independently of compaction.", {
+			utilization_percent: utilization,
+			activation_threshold_percent: config.activation_threshold_percent
+		});
+		return true;
+	}
+	return context_focus_activation_pending;
+}
+
+function context_focus_validate_model_plan(args) {
+	const mode = String(args && args.execution_mode || "");
+	const objective = String(args && args.objective || "").trim();
+	const inputSteps = Array.isArray(args && args.steps) ? args.steps : [];
+	if (!objective) return { ok: false, error: "A task objective is required." };
+	if (!(["single_step", "multi_step"].includes(mode))) return { ok: false, error: "execution_mode must be single_step or multi_step." };
+	if (mode === "single_step" && inputSteps.length !== 1) return { ok: false, error: "A single_step plan must contain exactly one step." };
+	if (mode === "multi_step" && inputSteps.length < 2) return { ok: false, error: "A multi_step plan must contain at least two steps." };
+	const ids = new Set();
+	const steps = [];
+	for (const raw of inputSteps) {
+		const stepId = String(raw && raw.step_id || "").trim();
+		const description = String(raw && raw.description || "").trim();
+		if (!stepId || !description) return { ok: false, error: "Every step requires a non-empty step_id and description." };
+		if (ids.has(stepId)) return { ok: false, error: "Duplicate step_id: " + stepId };
+		ids.add(stepId);
+		const disposition = String(raw.focus_disposition || "retain");
+		if (!["retain", "summary", "reference"].includes(disposition)) return { ok: false, error: "Invalid focus_disposition for step " + stepId + "." };
+		const dependsOn = Array.isArray(raw.depends_on) ? raw.depends_on.map(value => String(value)) : [];
+		if (new Set(dependsOn).size !== dependsOn.length || dependsOn.includes(stepId)) return { ok: false, error: "Step " + stepId + " has duplicate or self dependencies." };
+		steps.push({
+			step_id: stepId,
+			focus_artifact_id: context_management_new_continuity_id("focus"),
+			description: description,
+			depends_on: dependsOn,
+			focus_disposition: disposition,
+			status: "pending",
+			started_at: "",
+			completed_at: "",
+			transcript_start_index: null,
+			transcript_end_index: null,
+			result_summary: "",
+			result_reference: "",
+			focus_state: "not_eligible",
+			focus_ref: "",
+			focus_sha256: ""
+		});
+	}
+	for (const step of steps) {
+		for (const dependency of step.depends_on) {
+			if (!ids.has(dependency)) return { ok: false, error: "Step " + step.step_id + " depends on unknown step " + dependency + "." };
+		}
+	}
+	// Reject cycles. The dependency graph is also used to enforce sequential work.
+	const visiting = new Set();
+	const visited = new Set();
+	const byId = new Map(steps.map(step => [step.step_id, step]));
+	function visit(id) {
+		if (visiting.has(id)) return false;
+		if (visited.has(id)) return true;
+		visiting.add(id);
+		for (const dep of byId.get(id).depends_on) if (!visit(dep)) return false;
+		visiting.delete(id);
+		visited.add(id);
+		return true;
+	}
+	for (const step of steps) if (!visit(step.step_id)) return { ok: false, error: "The task plan contains a dependency cycle." };
+	return { ok: true, plan: { schema_version: 1, objective, execution_mode: mode, steps, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: "model_authored" } };
+}
+
+function context_focus_step_transcript_snapshot(step, sessionId) {
+	if (!step || step.transcript_start_index == null || step.transcript_end_index == null || !Array.isArray(gametext_arr) || String(step.transcript_session_id || sessionId) !== String(sessionId)) return [];
+	const start = Number(step.transcript_start_index);
+	const end = Number(step.transcript_end_index);
+	if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) return [];
+	const output = [];
+	for (let index = start; index <= Math.min(end, gametext_arr.length - 1); index++) {
+		const content = String(gametext_arr[index] == null ? "" : gametext_arr[index]);
+		if (content.trim()) output.push({ index, content });
+	}
+	return output;
+}
+
+function context_focus_step_range_isolated(ledger, parentTask, step) {
+	if (!step || step.transcript_start_index == null || step.transcript_end_index == null) return false;
+	const start = Number(step.transcript_start_index);
+	const end = Number(step.transcript_end_index);
+	if (!Number.isInteger(start) || !Number.isInteger(end) || end < start) return false;
+	for (const otherTask of (Array.isArray(ledger.tasks) ? ledger.tasks : [])) {
+		for (const other of (otherTask && otherTask.plan && Array.isArray(otherTask.plan.steps) ? otherTask.plan.steps : [])) {
+			if (otherTask.task_id === parentTask.task_id && other.step_id === step.step_id) continue;
+			if (other.focus_state === "offloaded") continue;
+			const otherStart = Number(other.transcript_start_index);
+			const otherEnd = Number(other.transcript_end_index);
+			if (!Number.isInteger(otherStart) || otherStart < 0) continue;
+			const effectiveEnd = Number.isInteger(otherEnd) && otherEnd >= otherStart ? otherEnd : (gametext_arr.length - 1);
+			if (start <= effectiveEnd && otherStart <= end) return false;
+		}
+	}
+	return true;
+}
+
+async function context_focus_offload_completed_steps(status) {
+	if (!context_focus_note_context_status(status)) return 0;
+	const sessionId = context_management_get_session_id();
+	const inProgressKey = step => String(step.parent_task_id || "") + "::" + String(step.step_id || "");
+	let offloadedCount = 0;
+	try {
+		await context_management_continuity_write;
+		let ledger = await context_management_load_continuity_ledger(sessionId);
+		const candidates = [];
+		for (const task of (Array.isArray(ledger.tasks) ? ledger.tasks : [])) {
+			for (const step of (task && task.plan && Array.isArray(task.plan.steps) ? task.plan.steps : [])) {
+				if (step.status !== "completed" || !["summary", "reference"].includes(String(step.focus_disposition || "")) || step.focus_state === "offloaded" || step.focus_ref) continue;
+				if (step.focus_disposition === "summary" && !String(step.result_summary || "").trim()) continue;
+				if (step.focus_disposition === "reference" && !String(step.result_reference || "").trim()) continue;
+				if (!context_focus_step_range_isolated(ledger, task, step)) {
+					step.focus_state = "deferred_overlapping_transcript";
+					continue;
+				}
+				const transcript = context_focus_step_transcript_snapshot(step, sessionId);
+				const stepEvents = (Array.isArray(task.events) ? task.events : [])
+					.filter(event => event && String(event.step_id || "") === String(step.step_id))
+					.map(event => JSON.parse(JSON.stringify(event)));
+				if (!transcript.length && !stepEvents.length) continue;
+				candidates.push({ parent_task_id: String(task.task_id), task_objective: context_management_get_task_request(task), step: JSON.parse(JSON.stringify(step)), transcript, step_events: stepEvents });
+			}
+		}
+		if (!candidates.length) return 0;
+		const focusId = await context_focus_get_stable_id(sessionId);
+		for (const candidate of candidates) {
+			const lockKey = inProgressKey({ parent_task_id: candidate.parent_task_id, step_id: candidate.step.step_id });
+			if (context_focus_step_offloads_in_progress.has(lockKey)) continue;
+			context_focus_step_offloads_in_progress.add(lockKey);
+			try {
+				const childId = String(candidate.step.focus_artifact_id || ("focus_" + context_management_new_continuity_id("step"))).replace(/[^A-Za-z0-9_.:-]/g, "_");
+				const capturedAt = new Date().toISOString();
+				const summary = String(candidate.step.result_summary || "").trim();
+				const reference = String(candidate.step.result_reference || "").trim();
+				const childTask = {
+					task_id: childId, created_at: capturedAt, updated_at: capturedAt,
+					transcript_session_id: sessionId,
+					transcript_start_index: candidate.step.transcript_start_index,
+					transcript_end_index: candidate.step.transcript_end_index,
+					task_state: "completed",
+					request: { representation: "verbatim", content: candidate.step.description, archive_ref: "conversation:" + focusId + ":" + childId + ":request" },
+					response: { representation: "summary", summary, reference },
+					events: candidate.step_events, related_task_ids: [candidate.parent_task_id], parent_task_id: candidate.parent_task_id
+				};
+				const payload = {
+					schema_version: 1,
+					kind: "context_focus_model_planned_step",
+					work_item_id: childId,
+					parent_task_id: candidate.parent_task_id,
+					task_objective: candidate.task_objective,
+					execution_mode: "model_authored_dependency_graph",
+					step: candidate.step,
+					task: childTask,
+					result_summary: summary,
+					result_reference: reference,
+					transcript_messages: candidate.transcript,
+					step_events: candidate.step_events,
+					transcript_session_id: sessionId,
+					stored_at: capturedAt,
+					source_archive_ref: "conversation:" + focusId
+				};
+				const saved = await context_focus_request("POST", "offload", { task_id: childId, snapshot: payload, state: "offloaded" }, sessionId);
+				if (!saved || !/^[a-f0-9]{64}$/i.test(String(saved.sha256 || ""))) throw new Error("Context Focus did not verify planned step " + candidate.step.step_id + ".");
+				const stored = await context_focus_request("GET", "tasks/" + encodeURIComponent(childId), null, sessionId);
+				if (!stored || !stored.snapshot || String(stored.sha256 || "").toLowerCase() !== String(saved.sha256).toLowerCase()) throw new Error("Context Focus step artifact failed read-back verification for " + candidate.step.step_id + ".");
+				const savedRef = String(saved.ref || ("context-focus://" + focusId + "/" + childId));
+				let applied = false;
+				await context_management_queue_continuity_update(sessionId, async mutableLedger => {
+					const parent = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === candidate.parent_task_id);
+					const liveStep = parent && parent.plan && Array.isArray(parent.plan.steps) ? parent.plan.steps.find(item => item && item.step_id === candidate.step.step_id) : null;
+					if (!liveStep || liveStep.status !== "completed" || liveStep.focus_ref) return;
+					liveStep.focus_state = "offloaded";
+					liveStep.focus_ref = savedRef;
+					liveStep.focus_sha256 = String(saved.sha256);
+					liveStep.focused_at = new Date().toISOString();
+					// The artifact contains the complete event payloads. Replace large
+					// parent-ledger copies only after SHA-256 read-back verification, so
+					// compaction does not re-ingest the same tool results a second time.
+					if (Array.isArray(parent.events)) {
+						for (const parentEvent of parent.events) {
+							if (!parentEvent || String(parentEvent.step_id || "") !== String(candidate.step.step_id)) continue;
+							parentEvent.content = "[Context Focus archived this step event. Restore the original event from " + savedRef + ".]";
+							parentEvent.metadata = Object.assign({}, parentEvent.metadata || {}, {
+								context_focus_offloaded: true, context_focus_ref: savedRef,
+								context_focus_sha256: String(saved.sha256), context_focus_step_id: String(candidate.step.step_id)
+							});
+							delete parentEvent.step_id;
+							delete parentEvent.step_focus_artifact_id;
+						}
+					}
+					mutableLedger.offloaded_tasks = Array.isArray(mutableLedger.offloaded_tasks) ? mutableLedger.offloaded_tasks : [];
+					if (!mutableLedger.offloaded_tasks.some(item => item && item.task_id === childId)) {
+						mutableLedger.offloaded_tasks.push({
+							task_id: childId, state: "offloaded", objective: String(candidate.step.description).slice(0, 240),
+							sha256: saved.sha256, ref: savedRef, transcript_count: candidate.transcript.length,
+							parent_task_id: candidate.parent_task_id, step_id: candidate.step.step_id
+						});
+					}
+					mutableLedger.context_focus = Object.assign({}, mutableLedger.context_focus || {}, {
+						enabled: true, active_task_id: String(mutableLedger.active_task_id || candidate.parent_task_id),
+						last_activation_reason: context_focus_activation_reason,
+						last_activation_threshold_percent: context_focus_get_config().activation_threshold_percent
+					});
+					applied = true;
+				});
+				if (applied) {
+					// Replace only the verified step transcript range, preserving indexes
+					// used by other task/step boundaries. The original is recoverable from
+					// the Context Focus artifact and the immutable session archive.
+					const start = Number(candidate.step.transcript_start_index);
+					const end = Number(candidate.step.transcript_end_index);
+					const marker = "[Context Focus: completed step '" + candidate.step.step_id + "' archived at " + savedRef + ". Handoff summary: " + summary + (reference ? " | Reference: " + reference : "") + ". Restore its full transcript through Lite Settings > Context Focus if needed.]";
+					if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end >= start && end < gametext_arr.length) {
+						const originalEntry = String(gametext_arr[start] || "");
+						const delimiter = String(get_instructendplaceholder() || "");
+						const prefix = delimiter && originalEntry.startsWith(delimiter) ? originalEntry.slice(0, delimiter.length) : "";
+						const suffix = delimiter && originalEntry.endsWith(delimiter) ? originalEntry.slice(-delimiter.length) : "";
+						gametext_arr[start] = prefix + marker + suffix;
+						for (let index = start + 1; index <= end; index++) gametext_arr[index] = "";
+					}
+					offloadedCount++;
+					console.info("[Context Focus] Offloaded a model-designated completed step before the next model continuation.", {
+						parent_task_id: candidate.parent_task_id, step_id: candidate.step.step_id,
+						focus_disposition: candidate.step.focus_disposition, ref: savedRef,
+						utilization_percent: Number(status && status.utilization_percent),
+						activation_threshold_percent: context_focus_get_config().activation_threshold_percent
+					});
+				}
+			} finally {
+				context_focus_step_offloads_in_progress.delete(lockKey);
+			}
+		}
+		return offloadedCount;
+	} catch (error) {
+		console.warn("[Context Focus] Model-planned step sweep failed; original transcript remains available.", error);
+		return offloadedCount;
+	}
+}
+
+async function context_focus_execute_task_plan(args) {
+	const operation = String(args && args.operation || "plan");
+	await context_management_request_capture_promise;
+	const sessionId = context_management_get_session_id();
+	await context_management_continuity_write;
+	let ledger = await context_management_load_continuity_ledger(sessionId);
+	let taskId = String(ledger.active_task_id || context_management_active_task_id || "");
+	let task = (Array.isArray(ledger.tasks) ? ledger.tasks : []).find(item => item && item.task_id === taskId);
+	if (!task) return { ok: false, status: "active_task_missing", instruction: "The user request has not been durably captured. Do not start external work; retry this local plan tool after Lite captures the request." };
+	if (operation === "plan" || operation === "revise_plan") {
+		const validated = context_focus_validate_model_plan(args);
+		if (!validated.ok) return { ok: false, status: "invalid_task_plan", error: validated.error };
+		let plan = validated.plan;
+		if (operation === "revise_plan") {
+			if (!task.plan || !Array.isArray(task.plan.steps)) return { ok: false, status: "task_plan_missing", instruction: "Create the initial plan first." };
+			const oldById = new Map(task.plan.steps.map(step => [String(step.step_id), step]));
+			for (const oldStep of task.plan.steps) {
+				if (!["pending", "failed", "blocked"].includes(String(oldStep.status || "pending"))) {
+					const replacement = plan.steps.find(step => step.step_id === oldStep.step_id);
+					if (!replacement || replacement.description !== oldStep.description || JSON.stringify(replacement.depends_on) !== JSON.stringify(oldStep.depends_on) || replacement.focus_disposition !== oldStep.focus_disposition) {
+						return { ok: false, status: "unsafe_plan_revision", step_id: oldStep.step_id, instruction: "A started/completed step cannot be removed or redefined. Add new steps and preserve existing started/completed step definitions." };
+					}
+				}
+			}
+			plan.steps = plan.steps.map(step => {
+				const old = oldById.get(step.step_id);
+				return old && !["failed", "blocked"].includes(String(old.status || "")) ? Object.assign({}, step, old) : step;
+			});
+			plan.created_at = task.plan.created_at || plan.created_at;
+			plan.revision = Number(task.plan.revision || 1) + 1;
+		} else if (task.plan) {
+			return { ok: false, status: "task_plan_already_exists", current_plan: task.plan, instruction: "Use revise_plan to extend a task after new information changes its structure, or continue using the existing plan." };
+		}
+		const planToSave = JSON.parse(JSON.stringify(plan));
+		await context_management_queue_continuity_update(sessionId, async mutableLedger => {
+			const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
+			if (!liveTask) throw new Error("Task disappeared while the model-authored plan was being saved.");
+			if (operation === "plan" && liveTask.plan) throw new Error("A task plan was concurrently created; use revise_plan.");
+			liveTask.plan = planToSave;
+			liveTask.updated_at = new Date().toISOString();
+		});
+		task.plan = planToSave;
+		return {
+			ok: true, status: operation === "plan" ? "task_plan_recorded" : "task_plan_revised",
+			task_id: taskId, execution_mode: plan.execution_mode, objective: plan.objective,
+			steps: plan.steps.map(step => ({ step_id: step.step_id, description: step.description, depends_on: step.depends_on, focus_disposition: step.focus_disposition, status: step.status })),
+			instruction: "Plan is durable. Start a step with step_update status=in_progress only after all its depends_on steps are completed. After completing each step, call step_update status=completed with a concise result_summary when focus_disposition=summary, or result_reference when focus_disposition=reference. Lite enforces dependencies and may durably offload only completed steps explicitly marked summary/reference when the configured Context Focus threshold is active."
+		};
+	}
+	if (operation !== "step_update") return { ok: false, status: "unknown_operation", operation };
+	if (!task.plan || !Array.isArray(task.plan.steps)) return { ok: false, status: "task_plan_required", instruction: "Call this tool with operation=plan and a model-authored single_step or multi_step dependency graph before updating a step." };
+	const stepId = String(args.step_id || "");
+	const nextStatus = String(args.status || "");
+	const step = task.plan.steps.find(item => item && item.step_id === stepId);
+	if (!step) return { ok: false, status: "unknown_step", step_id: stepId };
+	if (!["in_progress", "completed", "blocked", "failed"].includes(nextStatus)) return { ok: false, status: "invalid_step_status", step_id: stepId };
+	if (step.status === "completed") return { ok: false, status: "step_already_completed", step_id: stepId, focus_ref: step.focus_ref || "" };
+	if (nextStatus === "in_progress" || nextStatus === "completed") {
+		if (nextStatus === "in_progress") {
+			const otherRunning = task.plan.steps.find(item => item && item.step_id !== stepId && item.status === "in_progress");
+			if (otherRunning) return { ok: false, status: "another_step_in_progress", active_step_id: otherRunning.step_id, instruction: "Complete or explicitly block/fail the currently active step before starting another. Independent steps may be executed in any order, but Lite records one active step at a time to preserve non-overlapping, safely focusable transcript ranges." };
+		}
+		const unmet = step.depends_on.filter(dep => {
+			const dependency = task.plan.steps.find(item => item && item.step_id === dep);
+			return !dependency || dependency.status !== "completed";
+		});
+		if (unmet.length) return { ok: false, status: "dependencies_not_completed", step_id: stepId, unmet_dependencies: unmet, instruction: "Complete the listed predecessor steps before starting this step." };
+	}
+	const now = new Date().toISOString();
+	let completionFocusDisposition = String(step.focus_disposition || "retain");
+	if (nextStatus === "completed" && args.focus_disposition !== undefined) {
+		completionFocusDisposition = String(args.focus_disposition || "");
+		if (!["retain", "summary", "reference"].includes(completionFocusDisposition)) {
+			return { ok: false, status: "invalid_focus_disposition", step_id: stepId, allowed: ["retain", "summary", "reference"] };
+		}
+	}
+	if (nextStatus === "in_progress") {
+		if (step.status === "in_progress") return { ok: true, status: "step_already_in_progress", step_id: stepId };
+		step.status = "in_progress";
+		step.started_at = now;
+		step.transcript_session_id = sessionId;
+		step.transcript_start_index = Array.isArray(gametext_arr) ? gametext_arr.length : null;
+	} else if (nextStatus === "completed") {
+		if (step.status !== "in_progress") return { ok: false, status: "step_was_not_started", step_id: stepId, instruction: "Mark the step in_progress before performing it, then completed after its work finishes." };
+		const summary = String(args.result_summary || "").trim();
+		const reference = String(args.result_reference || "").trim();
+		if (completionFocusDisposition === "summary" && !summary) return { ok: false, status: "step_summary_required", step_id: stepId, instruction: "This step was designated for summary handoff. Supply result_summary before marking it completed." };
+		if (completionFocusDisposition === "reference" && !reference) return { ok: false, status: "step_reference_required", step_id: stepId, instruction: "This step was designated for reference handoff. Supply result_reference before marking it completed." };
+		step.focus_disposition = completionFocusDisposition;
+		step.status = "completed";
+		step.completed_at = now;
+		step.transcript_end_index = Array.isArray(gametext_arr) ? gametext_arr.length - 1 : null;
+		step.result_summary = summary;
+		step.result_reference = reference;
+		step.focus_state = step.focus_disposition === "retain" ? "not_eligible" : "eligible_waiting_for_threshold";
+	} else {
+		step.status = nextStatus;
+		step.status_reason = String(args.reason || "");
+		step.updated_at = now;
+	}
+	task.plan.updated_at = now;
+	task.updated_at = now;
+	const updatedStep = JSON.parse(JSON.stringify(step));
+	await context_management_queue_continuity_update(sessionId, async mutableLedger => {
+		const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
+		const liveStep = liveTask && liveTask.plan && Array.isArray(liveTask.plan.steps) ? liveTask.plan.steps.find(item => item && item.step_id === stepId) : null;
+		if (!liveStep) throw new Error("Step disappeared while progress was being saved: " + stepId);
+		if (liveStep.status === "completed" && updatedStep.status !== "completed") throw new Error("A completed step cannot be reopened.");
+		Object.assign(liveStep, updatedStep);
+		liveTask.plan.updated_at = now;
+		liveTask.updated_at = now;
+	});
+	Object.assign(step, updatedStep);
+	let focused = 0;
+	if (nextStatus === "completed" && step.focus_disposition !== "retain") {
+		let status = context_management_last_status;
+		try {
+			status = await context_management_request("GET", "status", null, sessionId);
+			context_management_last_status = status;
+		} catch (statusError) {
+			console.debug("[Context Focus] Could not refresh pressure after model step completion:", statusError);
+		}
+		focused = await context_focus_offload_completed_steps(status);
+	}
+	return {
+		ok: true, status: "step_" + nextStatus, task_id: taskId, step_id: stepId,
+		step_status: step.status, focus_disposition: step.focus_disposition,
+		focus_state: step.focus_state, focus_ref: step.focus_ref || "", focus_sha256: step.focus_sha256 || "",
+		focused_steps: focused, result_summary: step.result_summary || "", result_reference: step.result_reference || "",
+		instruction: nextStatus === "completed" ? "The step completion is durable. Continue only with steps whose dependencies are now satisfied. Do not repeat this completed step." : "Step state is durable. Begin or continue the declared step." 
+	};
+}
+
 function context_focus_transcript_snapshot(task, sessionId) {
 	const rawStart = task && task.transcript_start_index;
 	const rawEnd = task && task.transcript_end_index;
@@ -8008,6 +8455,19 @@ function context_focus_transcript_snapshot(task, sessionId) {
 async function context_focus_prepare_snapshot(snapshot) {
 	const config = context_focus_get_config();
 	if (!snapshot || !snapshot.continuity_ledger || config.mode === "disabled") return null;
+	const focusSessionId = String(snapshot.session_id || context_management_get_session_id());
+	// Last-chance threshold evaluation immediately before compaction. This keeps
+	// the independent Focus threshold effective even if the periodic browser poll
+	// was delayed while a long-running provider/tool operation was completing.
+	try {
+		const focusStatus = await context_management_request("GET", "status", null, focusSessionId);
+		context_management_last_status = focusStatus;
+		await context_focus_offload_completed_steps(focusStatus);
+		const refreshedLedger = await context_management_load_continuity_ledger(focusSessionId);
+		snapshot.continuity_ledger = JSON.parse(JSON.stringify(refreshedLedger));
+	} catch (stepFocusError) {
+		console.warn("[Context Focus] Pre-compaction model-step offload did not complete; retaining the original transcript in the compaction snapshot.", stepFocusError);
+	}
 	const sourceLedger = snapshot.continuity_ledger;
 	const tasks = Array.isArray(sourceLedger.tasks) ? sourceLedger.tasks : [];
 	const previousOffloaded = Array.isArray(sourceLedger.offloaded_tasks) ? sourceLedger.offloaded_tasks.filter(item => item && item.task_id) : [];
@@ -8015,7 +8475,13 @@ async function context_focus_prepare_snapshot(snapshot) {
 	const priorIds = new Set(previousOffloaded.map(item => String(item.task_id)));
 	const knownTaskCount = new Set(tasks.map(task => task && String(task.task_id || "")).filter(Boolean).concat(Array.from(priorIds))).size;
 	const alreadyFocused = previousFocus.enabled === true && priorIds.size > 0;
+	const activeTaskForPlan = tasks.find(task => task && task.task_id === sourceLedger.active_task_id);
+	const activeTaskHasModelPlan = !!(activeTaskForPlan && activeTaskForPlan.plan && Array.isArray(activeTaskForPlan.plan.steps));
 	const minTasks = config.min_tasks;
+	// Once the active task has a model-authored plan, its step-level focus
+	// decisions are authoritative. Do not fall back to the legacy whole-task
+	// task-count heuristic when the model chose retain or no step is completed.
+	if (activeTaskHasModelPlan && !alreadyFocused) return null;
 	if (!tasks.length || knownTaskCount < (config.mode === "always" ? 2 : minTasks)) {
 		if (!alreadyFocused) return null;
 	}
@@ -8482,7 +8948,13 @@ function context_management_capture_pending_user_request(value) {
 	const sessionId = context_management_get_session_id();
 	const key = context_management_pending_request_key(sessionId);
 	try { sessionStorage.setItem(key, request); } catch (e) {}
-	void context_management_record_user_request(String(value || "")).catch(error => console.error("[ACM] User-request ledger capture failed:", error));
+	// Generation must not race ahead of the durable request ledger. The original
+	// request is the authoritative recovery input if compaction or device recovery
+	// interrupts a multi-step tool workflow.
+	context_management_request_capture_promise = context_management_record_user_request(String(value || "")).catch(error => {
+		console.error("[ACM] User-request ledger capture failed:", error);
+		throw error;
+	});
 	try {
 		const save = indexeddb_save(key, request, true);
 		if (save && typeof save.catch === "function") save.catch(error => console.warn("[ACM] Could not persist the pending user request:", error));
@@ -8627,6 +9099,33 @@ function context_management_restore_autonomous_control_from_snapshot(snapshot, m
 	return !!meta.pending_user_request;
 }
 
+async function context_management_prepare_active_task_for_compaction(snapshot, meta) {
+	if (!snapshot || !snapshot.continuity_ledger || !meta) return false;
+	if (meta.resume_required === true && String(meta.pending_user_request || "").trim()) return true;
+	const ledger = snapshot.continuity_ledger;
+	const activeId = String(ledger.active_task_id || context_management_active_task_id || "");
+	const task = Array.isArray(ledger.tasks) ? ledger.tasks.find(item => item && item.task_id === activeId) : null;
+	if (!task) return false;
+	const taskState = String(task.task_state || "unassessed").toLowerCase();
+	if (["completed", "superseded", "cancelled"].includes(taskState)) return false;
+	const exactRequest = context_management_get_task_request(task);
+	if (!exactRequest) throw new Error("The active user task is not resumable because its exact verbatim request is missing.");
+	meta.resume_required = true;
+	meta.pending_user_request = exactRequest;
+	context_management_resume_required = true;
+	context_management_pending_user_request = exactRequest;
+	snapshot.metadata = Object.assign({}, snapshot.metadata || {}, {
+		resume_required: true,
+		pending_user_request: exactRequest,
+		active_task_id: task.task_id
+	});
+	snapshot.pending_user_request = exactRequest;
+	console.info("[ACM] Preserving an unfinished ordinary user task for automatic continuation after rollover.", {
+		task_id: task.task_id, task_state: taskState
+	});
+	return true;
+}
+
 async function context_management_get_compaction_snapshot(meta) {
 	if (!meta || !meta.session_id || !meta.ticket) throw new Error("Cannot capture a compaction snapshot without a session and maintenance ticket");
 	if (meta.compaction_snapshot_key && meta.compaction_snapshot_sha256) {
@@ -8643,6 +9142,10 @@ async function context_management_get_compaction_snapshot(meta) {
 	// consume the requested work window, then mark the exact original request as
 	// resumable in the backend control metadata.
 	await context_management_prepare_autonomous_task_for_compaction(snapshot, meta);
+	// Ordinary user requests with unfinished tool workflows are resumable too;
+	// explicit duration is required only for time-budget accounting, not for task
+	// continuity. Completed tasks are not replayed.
+	await context_management_prepare_active_task_for_compaction(snapshot, meta);
 	const key = "context_compaction_snapshot_" + meta.session_id + "_" + meta.ticket;
 	const saved = await context_management_store_verified(key, snapshot);
 	meta.compaction_snapshot_key = saved.ref;
@@ -8768,7 +9271,7 @@ function context_management_append_compaction_receipt(meta, checkpointState) {
 	const receipt = context_management_build_compaction_receipt(meta, checkpointState);
 	if (!receipt) return false;
 	const note = "[Context compaction receipt — system-generated continuity record; this is not a new user request.]\n\n" + receipt +
-		"\n\nThis note records the prior session's compacted state. Use verified Memory as continuity context. If the application submits an explicit continuation prompt for an active autonomous task, resume that same task using its remaining time budget; do not wait for another user message or restart its original duration. Otherwise, wait for the user's next instruction.";
+		"\n\nThis note records the prior session's compacted state. Use verified Memory as continuity context. If the application submits a continuation prompt for an unfinished user task, continue that exact task from its recorded progress; do not treat this receipt as a new request or switch to an older task. If there is no pending continuation prompt, wait for the user's next instruction.";
 	if (localsettings.opmode === 3) {
 		const speaker = String(localsettings.chatopponent || "Assistant").trim() || "Assistant";
 		gametext_arr.push("\n" + speaker + ": " + note);
@@ -8796,7 +9299,7 @@ function context_management_schedule_resume_retry(sessionId) {
 	const attempt = Math.max(0, Number(context_management_resume_retry_attempts[sid] || 0));
 	const delay = delays[Math.min(attempt, delays.length - 1)];
 	context_management_resume_retry_attempts[sid] = Math.min(attempt + 1, delays.length - 1);
-	console.warn("[ACM] Autonomous continuation for " + sid + " remains queued; retrying catalog restoration/dispatch in " + delay + " ms.");
+	console.warn("[ACM] Continuation for " + sid + " remains queued; retrying catalog restoration/dispatch in " + delay + " ms.");
 	context_management_resume_retry_timers[sid] = setTimeout(() => {
 		delete context_management_resume_retry_timers[sid];
 		void context_management_attempt_resume_dispatch(sid);
@@ -8884,7 +9387,7 @@ async function context_management_attempt_resume_dispatch(sessionId) {
 		const catalogReady = await MCPToolCatalogRestoreForContinuation(sid);
 		if (!catalogReady || !catalogReady.ok) {
 			await context_management_set_resume_execution_status(sid, "paused_for_compaction");
-			console.warn("[ACM] Autonomous continuation remains queued because MCP schemas are unavailable:", catalogReady);
+			console.warn("[ACM] Continuation remains queued because MCP schemas are unavailable:", catalogReady);
 			context_management_schedule_resume_retry(sid);
 			return false;
 		}
@@ -8920,13 +9423,13 @@ async function context_management_attempt_resume_dispatch(sessionId) {
 			clearTimeout(context_management_resume_retry_timers[sid]);
 			delete context_management_resume_retry_timers[sid];
 		}
-		console.info("[ACM] Autonomous continuation completed successfully.", { session_id: sid });
+		console.info("[ACM] Continuation completed successfully.", { session_id: sid });
 		return true;
 	} catch (error) {
 		if (!generationCompleted) await context_management_set_resume_execution_status(sid, "paused_for_compaction");
 		console.error(generationCompleted
 			? "[ACM] Continuation completed, but queue cleanup failed; retrying cleanup without replaying generation:"
-			: "[ACM] Automatic autonomous continuation dispatch failed; prompt retained for retry:", error);
+			: "[ACM] Automatic continuation dispatch failed; prompt retained for retry:", error);
 		context_management_schedule_resume_retry(sid);
 		return false;
 	} finally {
@@ -8946,7 +9449,7 @@ async function context_management_apply_rollover(meta, checkpointState) {
 			meta.autonomous_task = recoveredControl;
 			meta.resume_required = true;
 			meta.pending_user_request = String(meta.pending_user_request || checkpointState.pending_user_request || "").trim();
-			console.warn("[ACM] Recovered autonomous continuation control from the compacted task ledger:", recoveredControl.task_id);
+			console.warn("[ACM] Recovered autonomous execution control from the compacted task ledger:", recoveredControl.task_id);
 		}
 	}
 	const pendingRequest = String(meta.pending_user_request || checkpointState.pending_user_request || "").trim();
@@ -9028,6 +9531,28 @@ async function context_management_apply_rollover(meta, checkpointState) {
 	render_gametext(true);
 	update_for_sidepanel();
 
+	// The prior active step belongs to the archived session. Rebase its capture
+	// window to the new transcript after the verified compaction receipt, so the
+	// resumed operation can itself become a safely focusable, non-overlapping unit.
+	if (meta.resume_required && checkpointState.continuity_ledger) {
+		const resumedLedger = await context_management_load_continuity_ledger(newSessionId);
+		const resumedTask = (Array.isArray(resumedLedger.tasks) ? resumedLedger.tasks : []).find(item => item && item.task_id === resumedLedger.active_task_id);
+		const activeSteps = resumedTask && resumedTask.plan && Array.isArray(resumedTask.plan.steps)
+			? resumedTask.plan.steps.filter(step => step && step.status === "in_progress") : [];
+		if (activeSteps.length) {
+			for (const activeStep of activeSteps) {
+				activeStep.transcript_session_id = newSessionId;
+				activeStep.transcript_start_index = Array.isArray(gametext_arr) ? gametext_arr.length : null;
+				activeStep.transcript_end_index = null;
+			}
+			resumedTask.updated_at = new Date().toISOString();
+			await context_management_save_continuity_ledger(newSessionId, resumedLedger);
+			console.info("[Context Focus] Rebased the active model-planned step to the post-compaction transcript.", {
+				task_id: resumedTask.task_id, step_ids: activeSteps.map(step => step.step_id), transcript_start_index: Array.isArray(gametext_arr) ? gametext_arr.length : null
+			});
+		}
+	}
+
 	let resumePrompt = "";
 	if (meta.resume_required) {
 		// This instruction is application-owned control text. Never execute a
@@ -9050,6 +9575,11 @@ async function context_management_apply_rollover(meta, checkpointState) {
 		}
 	}
 	if (resumePrompt) {
+		const resumeLedger = checkpointState && checkpointState.continuity_ledger && typeof checkpointState.continuity_ledger === "object" ? checkpointState.continuity_ledger : null;
+		const resumeTaskId = String(resumeLedger && resumeLedger.active_task_id || "");
+		const resumeTask = resumeLedger && Array.isArray(resumeLedger.tasks) ? resumeLedger.tasks.find(task => task && task.task_id === resumeTaskId) : null;
+		const planContinuation = context_focus_build_task_plan_resume_instruction(resumeTask);
+		if (planContinuation) resumePrompt += planContinuation;
 		if (MCPToolCatalogCanResolveCatalog()) {
 			resumePrompt += "\n\nTool invocation requirements for this continuation: use only exact function names and argument schemas actually exposed to the current generation. Do not invent tool names or print pseudo tool calls as ordinary prose. If a required capability is not exposed or its name is uncertain, invoke the local MCP catalog resolver (koboldai_internal_mcp_catalog_resolve) to discover the currently registered name and schema, then make a separate call using that schema. Follow any structured reason.retry_decision and reason.next_action returned by Lite. For Gemma native tool-call markup, use the exact form <|tool_call>call:ToolName{...}<tool_call|>; do not insert whitespace between call: and ToolName and do not escape or alter the closing marker.";
 		}
@@ -9148,9 +9678,28 @@ function context_management_render_progress(progress, state, operationId) {
 	}
 }
 
-async function context_management_wait_for_compaction_job(operationId, sessionId, ticket, recoverySnapshot = null) {
-	const id = String(operationId || "").trim();
+async function context_management_get_device_recovery_status() {
+	try {
+		const base = String(custom_kobold_endpoint || "").replace(/\/+$/, "");
+		// Embedded Lite often uses a same-origin KoboldCpp endpoint, where
+		// custom_kobold_endpoint is intentionally empty. Preserve that route.
+		const endpoint = (base ? base : "") + "/api/extra/device-recovery/status";
+		const url = apply_proxy_url(endpoint, true);
+		const response = await fetch(url, { method: "GET", headers: get_kobold_header(), cache: "no-store" });
+		if (!response.ok) return null;
+		const value = await response.json();
+		return value && typeof value === "object" ? value : null;
+	} catch (error) {
+		// Older backends may not expose device-recovery status. The durable
+		// compaction-job/session-status recovery path remains available.
+		return null;
+	}
+}
+
+async function context_management_wait_for_compaction_job(operationId, sessionId, ticket, recoverySnapshot = null, transactionMeta = null) {
+	let id = String(operationId || "").trim();
 	if (!/^acm_[a-f0-9]{32}$/i.test(id)) throw new Error("Backend returned an invalid compaction operation_id");
+	let activeTicket = String(ticket || "");
 	let lastProgress = "";
 	let transportFailures = 0;
 	let recoveryAttempts = 0;
@@ -9173,7 +9722,7 @@ async function context_management_wait_for_compaction_job(operationId, sessionId
 		}
 		if (!operation || operation.operation_id !== id) throw new Error("Backend returned a mismatched compaction operation record");
 		if (operation.session_id && operation.session_id !== sessionId) throw new Error("Compaction operation belongs to a different Lite session");
-		if (operation.ticket && operation.ticket !== ticket) throw new Error("Compaction operation belongs to a different maintenance ticket");
+		if (operation.ticket && operation.ticket !== activeTicket) throw new Error("Compaction operation belongs to a different maintenance ticket");
 		const state = String(operation.status || "").toLowerCase();
 		if (state === "succeeded") {
 			const result = operation.result;
@@ -9188,17 +9737,103 @@ async function context_management_wait_for_compaction_job(operationId, sessionId
 			context_management_render_progress(operation.progress || {}, "succeeded", id);
 			return { operation: operation, result: result, checkpoint_sha256: digest };
 		}
-		if (["failed", "interrupted"].includes(state) && recoverySnapshot && recoveryAttempts < 1) {
+		if (["failed", "interrupted"].includes(state) && recoverySnapshot) {
 			recoveryAttempts++;
-			console.warn("[ACM] Resuming interrupted/failed compaction with the same operation ID; verified segment artifacts will be reused.", {
-				operation_id: id, previous_status: state, error: operation.error || null
-			});
-			const resumed = await context_management_request("POST", "compact", {
-				ticket: ticket,
-				snapshot: recoverySnapshot
-			}, sessionId);
-			if (!resumed || resumed.status !== "accepted" || resumed.operation_id !== id) {
-				throw new Error("Backend did not resume the existing compaction operation: " + JSON.stringify(resumed));
+			const deviceRecovery = await context_management_get_device_recovery_status();
+			if (deviceRecovery && deviceRecovery.pending === true) {
+				const recoveryDelay = Math.max(0, Number(deviceRecovery.retry_interval_seconds || 5) * 1000);
+				context_management_render_progress(operation.progress || {}, "device_recovery_pending", id);
+				console.warn("[ACM] Waiting for the backend's Vulkan device recovery to finish before resubmitting the interrupted compaction job.", {
+					status: deviceRecovery.status, retry_in_ms: recoveryDelay, attempt: recoveryAttempts
+				});
+				await context_management_sleep(recoveryDelay);
+				continue;
+			}
+			// A device-recovery restart creates a new process-local ContextManager.
+			// The Lite transaction and its policy survive in IndexedDB, but the new
+			// manager starts with SessionPolicy.enabled=false. Re-register the exact
+			// transaction policy before reading status or requesting a fresh ticket;
+			// otherwise POST /begin fails with HTTP 409 "Context management is disabled".
+			if (!transactionMeta || !transactionMeta.archive_key || !transactionMeta.archive_sha256) {
+				throw new Error("Backend restarted during compaction, but Lite has no verified archive transaction to resume.");
+			}
+			const recoveryPolicy = Object.assign(
+				{},
+				transactionMeta.policy && typeof transactionMeta.policy === "object"
+					? transactionMeta.policy : context_management_get_config(),
+				{ enabled: true }
+			);
+			const restoredPolicyStatus = await context_management_request(
+				"POST", "configure", { config: recoveryPolicy }, sessionId
+			);
+			if (!restoredPolicyStatus || restoredPolicyStatus.session_id !== sessionId || restoredPolicyStatus.enabled !== true) {
+				throw new Error("Restarted backend did not restore the saved context-management policy: " + JSON.stringify(restoredPolicyStatus));
+			}
+			transactionMeta.policy = recoveryPolicy;
+			await context_management_save_pending(transactionMeta);
+			const backendStatus = await context_management_request("GET", "status", null, sessionId);
+			if (backendStatus && backendStatus.state !== "maintenance") {
+				// The job journal survived os.execv, but ContextManager's session ticket
+				// was process-local and has been lost. Obtain a fresh ticket, re-register
+				// the verified archive, then submit the exact saved snapshot again. The
+				// backend derives the artifact namespace from session+snapshot+model, so
+				// completed MAP/REDUCE artifacts remain reusable across the new operation.
+				if (!transactionMeta || !transactionMeta.archive_key || !transactionMeta.archive_sha256) {
+					throw new Error("Backend restarted during compaction, but Lite has no verified archive transaction to resume.");
+				}
+				console.warn("[ACM] Backend process restarted during compaction; restoring the maintenance transaction with a fresh ticket.", {
+					old_operation_id: id, old_ticket: activeTicket, backend_state: backendStatus.state,
+					previous_status: state, recovery_attempt: recoveryAttempts
+				});
+				const begun = await context_management_request("POST", "begin", {
+					force: backendStatus.state === "normal",
+					context_limit: context_management_get_context_limit()
+				}, sessionId);
+				if (!begun || !begun.ticket) throw new Error("Restarted backend did not issue a new maintenance ticket: " + JSON.stringify(begun));
+				activeTicket = String(begun.ticket);
+				transactionMeta.ticket = activeTicket;
+				transactionMeta.stage = "maintenance_started_after_backend_restart";
+				delete transactionMeta.compaction_operation_id;
+				delete transactionMeta.compaction_operation_ticket;
+				delete transactionMeta.compaction_job_sha256;
+				delete transactionMeta.compaction_job_acknowledged;
+				await context_management_save_pending(transactionMeta);
+				const archive = await context_management_read_verified(transactionMeta.archive_key, transactionMeta.archive_sha256);
+				await context_management_request("POST", "archive", {
+					ticket: activeTicket, archive_ref: transactionMeta.archive_key,
+					archive_sha256: archive.sha256, verified: true
+				}, sessionId);
+				transactionMeta.stage = "archive_verified_after_backend_restart";
+				await context_management_save_pending(transactionMeta);
+				const restartedSubmission = await context_management_request("POST", "compact", {
+					ticket: activeTicket, snapshot: recoverySnapshot
+				}, sessionId);
+				if (!restartedSubmission || restartedSubmission.status !== "accepted" || !restartedSubmission.operation_id || !/^acm_[a-f0-9]{32}$/i.test(String(restartedSubmission.operation_id))) {
+					throw new Error("Restarted backend did not accept the saved compaction snapshot: " + JSON.stringify(restartedSubmission));
+				}
+				id = String(restartedSubmission.operation_id);
+				transactionMeta.compaction_operation_id = id;
+				transactionMeta.compaction_operation_ticket = activeTicket;
+				transactionMeta.compaction_job_status = "accepted_after_backend_restart";
+				transactionMeta.stage = "compaction_submitted_after_backend_restart";
+				await context_management_save_pending(transactionMeta);
+			} else if (state === "interrupted") {
+				console.warn("[ACM] Resuming interrupted compaction with the original maintenance ticket; verified segment artifacts will be reused.", {
+					operation_id: id, previous_status: state, error: operation.error || null,
+					recovery_attempt: recoveryAttempts
+				});
+				const resumed = await context_management_request("POST", "compact", {
+					ticket: activeTicket,
+					snapshot: recoverySnapshot
+				}, sessionId);
+				if (!resumed || resumed.status !== "accepted" || resumed.operation_id !== id) {
+					throw new Error("Backend did not resume the existing compaction operation: " + JSON.stringify(resumed));
+				}
+			} else {
+				// A failed job in a still-live maintenance session is not necessarily
+				// transient. Fail visibly instead of retrying a permanent error forever.
+				const detail = String(operation.error || "The compaction job failed while its maintenance ticket remained active.");
+				throw new Error("Backend compaction job failed: " + detail);
 			}
 			lastProgress = "";
 			continue;
@@ -9400,7 +10035,7 @@ async function context_management_run(status, forceResume = false) {
 			if (meta.compaction_operation_id) {
 				const recoverySnapshot = await context_management_get_compaction_snapshot(meta);
 				const completed = await context_management_wait_for_compaction_job(
-					meta.compaction_operation_id, sessionId, meta.ticket, recoverySnapshot
+					meta.compaction_operation_id, sessionId, meta.ticket, recoverySnapshot, meta
 				);
 				compacted = completed.result;
 				meta.compaction_job_sha256 = completed.checkpoint_sha256;
@@ -9423,7 +10058,7 @@ async function context_management_run(status, forceResume = false) {
 					meta.stage = "compaction_submitted";
 					await context_management_save_pending(meta);
 					const completed = await context_management_wait_for_compaction_job(
-						meta.compaction_operation_id, sessionId, meta.ticket, compactionSnapshot
+						meta.compaction_operation_id, sessionId, meta.ticket, compactionSnapshot, meta
 					);
 					compacted = completed.result;
 					meta.compaction_job_sha256 = completed.checkpoint_sha256;
@@ -9523,6 +10158,10 @@ async function context_management_poll(forceResume = false) {
 	try {
 		const status = await context_management_request("GET", "status");
 		context_management_last_status = status;
+		context_focus_note_context_status(status);
+		// Focus model-designated completed task steps as soon as the independent
+		// threshold is reached, before maintenance_due/critical starts MAP/REDUCE.
+		await context_focus_offload_completed_steps(status);
 		const statusSignature = [status.state, status.utilization_percent, status.used_tokens, status.context_limit].join("|");
 		if (statusSignature !== context_management_last_status_signature) {
 			context_management_last_status_signature = statusSignature;
@@ -12219,6 +12858,7 @@ const MCP_CATALOG_RESOLVER_NAME = "koboldai_internal_mcp_catalog_resolve";
 const MCP_BACKEND_DISCOVERY_TOOL_NAME = "koboldcpp_tool_discover"; // Reserved by KoboldCpp; always exposed when its route is available.
 const MCP_SOURCE_RETRIEVE_NAME = "koboldai_internal_web_research";
 const MCP_SOURCE_RETRIEVE_LEGACY_NAME = "koboldai_internal_source_retrieve"; // Backward-compatible execution alias; primary model-facing name is web_research.
+const MCP_CONTEXT_TASK_PLAN_TOOL_NAME = "koboldai_internal_context_task_plan"; // Lite-local model-authored task/dependency planner and progress ledger.
 // Keep schemas out of prompt payloads when a provider catalog is unusually
 // large. Small catalogs remain fully exposed; large catalogs are relevance-
 // filtered against the current prompt, with the local resolver always present.
@@ -14151,6 +14791,45 @@ async function MCPToolCatalogResolveNeededTool(args) {
 	};
 }
 
+function MCPContextTaskPlanToolDefinition() {
+	return {
+		type: "function",
+		function: {
+			name: MCP_CONTEXT_TASK_PLAN_TOOL_NAME,
+			description: "REQUIRED LOCAL TASK-STRUCTURE AND PROGRESS TOOL FOR CONTEXT FOCUS. Before the first external/provider tool call for a user request, classify the request as single_step or multi_step and record a plan using operation=plan. The model itself determines the natural work units and dependencies: an empty depends_on means a step is independent and can be selected whenever ready; listed dependencies mean it must wait until those predecessor steps are completed. Do not split by URL, file, source type, item count, or any fixed domain heuristic: choose work units according to the actual task and its dependency structure. Lite records one active step at a time so each step has a non-overlapping, safely focusable transcript; this serialization does not impose an order between independent ready steps. For each step choose focus_disposition: retain when later work needs the full transcript/result; summary when a concise handoff is sufficient; reference when a durable artifact/reference is sufficient. You may initially select retain when unsure, then set focus_disposition to retain/summary/reference in the step_update completion call after inspecting the actual result. Mark a step in_progress before its work and completed after it finishes, supplying result_summary or result_reference when required by the selected focus_disposition. Lite validates dependency order, records progress durably, and offloads only model-designated completed steps when Context Focus is activated. Use revise_plan if new information changes the work breakdown; preserve definitions/state for any started or completed step. This tool is local to Lite and does not require ContextVault or an MCP provider.",
+			parameters: {
+				type: "object",
+				properties: {
+					operation: { type: "string", enum: ["plan", "revise_plan", "step_update"], description: "plan creates the initial dependency graph; revise_plan extends/reorganizes pending work without redefining started/completed steps; step_update records in_progress/completed/blocked/failed." },
+					objective: { type: "string", description: "The overall requested outcome in the model's own operational terms." },
+					execution_mode: { type: "string", enum: ["single_step", "multi_step"], description: "The model's classification of whether the user request needs one atomic step or multiple work steps." },
+					steps: {
+						type: "array",
+						description: "Model-authored work graph. Use one item for single_step, two or more for multi_step. Keep steps as coarse or fine as the task warrants; do not mechanically split by input count or tool type.",
+						items: {
+							type: "object",
+							properties: {
+								step_id: { type: "string", description: "Stable unique identifier within this task." },
+								description: { type: "string", description: "Concrete action/outcome represented by this step." },
+								depends_on: { type: "array", items: { type: "string" }, description: "IDs of predecessor steps that must be completed first. Empty means independent." },
+								focus_disposition: { type: "string", enum: ["retain", "summary", "reference"], description: "retain keeps detailed transcript; summary permits offload with a model-written concise handoff; reference permits offload when a durable output reference is sufficient." }
+							},
+							required: ["step_id", "description", "depends_on", "focus_disposition"]
+						}
+					},
+					step_id: { type: "string", description: "Step identifier for step_update." },
+					status: { type: "string", enum: ["in_progress", "completed", "blocked", "failed"], description: "New step state." },
+					result_summary: { type: "string", description: "Required when completing a step whose focus_disposition is summary; preserve only information needed by downstream steps or the final response." },
+					result_reference: { type: "string", description: "Required when completing a step whose focus_disposition is reference; use an actual durable artifact URI/path/identifier returned by a tool." },
+					focus_disposition: { type: "string", enum: ["retain", "summary", "reference"], description: "Optional final focus decision supplied with status=completed, allowing the model to choose after inspecting the actual result. Overrides the planned disposition for this completed step." },
+					reason: { type: "string", description: "Optional reason for marking a step blocked or failed." }
+				},
+				required: ["operation"]
+			}
+		}
+	};
+}
+
 function MCPToolCatalogResolverToolDefinition() {
 	return {
 		type: "function",
@@ -14717,6 +15396,11 @@ function MCPToolCatalogStatus() {
 			const name = schema && schema.function && schema.function.name;
 			if (name && !names.has(name)) { allowedtools.push(schema); names.add(name); }
 		}
+		// The task planner is a Lite-local orchestration tool. It remains available
+		// without ContextVault and without any provider catalog.
+		if (typeof context_focus_get_config === "function" && context_focus_get_config().mode !== "disabled" && !names.has(MCP_CONTEXT_TASK_PLAN_TOOL_NAME)) {
+			allowedtools.push(MCPContextTaskPlanToolDefinition());
+		}
 		// Expose resolver and source-retrieval orchestration even for an empty
 		// first-run catalog. Both use the current provider catalog and live schemas.
 		if (MCPToolCatalogCanResolveCatalog()) {
@@ -14737,6 +15421,7 @@ function MCPToolCatalogStatus() {
 	}
 	function MCPToolIsAllowed(toolName)
 	{
+		if (toolName === MCP_CONTEXT_TASK_PLAN_TOOL_NAME) return typeof context_focus_get_config === "function" && context_focus_get_config().mode !== "disabled";
 		if (toolName === MCP_CATALOG_RESOLVER_NAME || toolName === MCP_SOURCE_RETRIEVE_NAME || toolName === MCP_SOURCE_RETRIEVE_LEGACY_NAME) return MCPToolCatalogCanResolveCatalog();
 		const providers = MCPToolCatalogCurrentProviders();
 		if (!toolName || !providers || Object.keys(providers).length === 0) return false;
@@ -15146,8 +15831,8 @@ function MCPToolCatalogStatus() {
 		const answer = String(visibleText || "");
 		const assistantText = localsettings.opmode == 3 ? wrap_newgen_chat_format(answer) : answer;
 		if (assistantText) gametext_arr.push(assistantText);
-		void context_management_record_task_event("tool_result", callresp).catch(error => console.error("[ACM] Tool-result capture failed:", error));
-		void context_management_record_task_event("assistant_response", answer).catch(error => console.error("[ACM] Assistant result capture failed:", error));
+		void context_management_record_task_event("tool_result", callresp, { execution_status: "completed", tool_name: callresp.name || "" }).catch(error => console.error("[ACM] Tool-result capture failed:", error));
+		void context_management_record_task_event("assistant_response", answer, { turn_complete: true }).catch(error => console.error("[ACM] Assistant result capture failed:", error));
 		pending_response_id = "";
 		poll_in_progress = false;
 		show_abort_button(false);
@@ -15155,7 +15840,7 @@ function MCPToolCatalogStatus() {
 		render_gametext(false, false);
 	}
 
-	function MCPToolCallFinishCurrent(toolcall_obj, callresp)
+	async function MCPToolCallFinishCurrent(toolcall_obj, callresp)
 	{
 		let callresptxt = "";
 		if(!(gametext_arr.length>0 && gametext_arr[gametext_arr.length-1].trim().endsWith("{{[OUTPUT]}}")))
@@ -15172,21 +15857,22 @@ function MCPToolCatalogStatus() {
 		try {
 			const parsedToolContent = typeof callresp.content === "string" ? JSON.parse(callresp.content) : callresp.content;
 			if (parsedToolContent && parsedToolContent.executed === false) {
-				executionMetadata = {
+				executionMetadata = Object.assign(executionMetadata, {
 					execution_status: "not_executed",
 					tool_name: callresp.name || "",
 					result_status: parsedToolContent.status || "not_executed",
 					retry_required: parsedToolContent.retry_required === true
-				};
+				});
 			} else if (parsedToolContent && parsedToolContent.target_tool_execution && parsedToolContent.target_tool_execution.executed === false) {
-				executionMetadata = {
+				executionMetadata = Object.assign(executionMetadata, {
 					execution_status: "resolver_only_target_not_executed",
 					tool_name: callresp.name || "",
 					requested_target: parsedToolContent.target_tool_execution.requested_tool_name || ""
-				};
+				});
 			}
 		} catch (_) { /* Preserve the raw tool result when it is not JSON. */ }
-		void context_management_record_task_event("tool_result", callresp, executionMetadata).catch(error => console.error("[ACM] Tool-result capture failed:", error));
+		try { await context_management_record_task_event("tool_result", callresp, executionMetadata); }
+		catch (error) { console.error("[ACM] Tool-result capture failed:", error); }
 
 		if(toolcall_obj.tool_calls.length > 1)
 		{
@@ -15301,6 +15987,44 @@ function MCPToolCatalogStatus() {
 			callresp.content = JSON.stringify({ error: "Invalid tool arguments" });
 			MCPToolCallFinishCurrent(toolcall_obj, callresp);
 			return;
+		}
+		const sourceCallUrls = typeof MCPSourceExtractInputUrls === "function" ? MCPSourceExtractInputUrls(callargs) : [];
+		void context_management_record_task_event("tool_call", { name: callname, arguments: callargs, tool_call_id: callid }, {
+			tool_name: callname, tool_call_id: callid, source_urls: sourceCallUrls
+		}).catch(error => console.error("[ACM] Tool-call capture failed:", error));
+
+		// Model-authored task plan/progress is handled locally by Lite; it is not
+		// sent to an MCP provider and does not depend on ContextVault.
+		if (callname === MCP_CONTEXT_TASK_PLAN_TOOL_NAME) {
+			pending_response_id = "toolcall-task-plan-" + Date.now().toString(36);
+			context_focus_execute_task_plan(callargs).then(result => {
+				callresp.content = JSON.stringify(result);
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
+			}).catch(error => {
+				callresp.content = JSON.stringify({ ok: false, status: "task_plan_failed", error: error && error.message ? error.message : String(error), instruction: "Do not start external work until the task plan has been recorded successfully." });
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
+			});
+			return;
+		}
+
+		// When Context Focus is active, require the model-authored dependency graph
+		// before executing any provider action. This prevents untracked work from
+		// entering a workflow that may later be focused or resumed.
+		if (context_focus_get_config().mode !== "disabled" && callname !== MCP_CATALOG_RESOLVER_NAME) {
+			const activeTask = context_management_continuity_cache && Array.isArray(context_management_continuity_cache.tasks)
+				? context_management_continuity_cache.tasks.find(item => item && item.task_id === context_management_active_task_id) : null;
+			if (!activeTask || !activeTask.plan || !Array.isArray(activeTask.plan.steps)) {
+				callresp.content = JSON.stringify({ ok: false, status: "task_plan_required", operation_executed: false, instruction: "No task plan is recorded for this user request. First call " + MCP_CONTEXT_TASK_PLAN_TOOL_NAME + " with operation=plan, an explicit single_step or multi_step classification, concrete steps, and their dependencies. Then retry this provider call." });
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
+				return;
+			}
+			const runningSteps = activeTask.plan.steps.filter(step => step && step.status === "in_progress");
+			if (!runningSteps.length) {
+				const readySteps = activeTask.plan.steps.filter(step => step && step.status === "pending" && (step.depends_on || []).every(dep => activeTask.plan.steps.some(item => item && item.step_id === dep && item.status === "completed"))).map(step => ({ step_id: step.step_id, description: step.description }));
+				callresp.content = JSON.stringify({ ok: false, status: "step_start_required", operation_executed: false, ready_steps: readySteps, instruction: "No planned step is marked in_progress. Call " + MCP_CONTEXT_TASK_PLAN_TOOL_NAME + " with operation=step_update, status=in_progress and a ready step_id before invoking provider tools." });
+				MCPToolCallFinishCurrent(toolcall_obj, callresp);
+				return;
+			}
 		}
 
 		// Generic source retrieval is a Lite-local orchestrator over the currently
@@ -28481,6 +29205,10 @@ function MCPToolCatalogStatus() {
 	const submit_generation = asyncRunner(function* (senttext)
 	{
 		warn_unsaved = true;
+		// prepare_submit_generation captures the verbatim user request before
+		// scheduling this asyncRunner. Await its IndexedDB write before the model
+		// can produce tool calls or a maintenance snapshot can be constructed.
+		yield context_management_request_capture_promise;
 		yield MCPToolCatalogHydrateFromIndexedDB();
 		let newgen = senttext;
 		let img_gen_trigger_prompt = "";
@@ -31982,7 +32710,9 @@ function MCPToolCatalogStatus() {
 		if(gentxt!="")
 		{
 			gametext_arr.push(gentxt); //delete last message if retry is hit, since response was added
-			void context_management_record_task_event("assistant_response", gentxt).catch(error => console.error("[ACM] Assistant result capture failed:", error));
+			const responseHasToolCalls = context_management_has_tool_calls(last_response_obj) ||
+				(Array.isArray(synchro_polled_resptoolcalls) && synchro_polled_resptoolcalls.length > 0) || last_stop_reason === "tool_calls";
+			void context_management_record_task_event("assistant_response", gentxt, { turn_complete: !responseHasToolCalls }).catch(error => console.error("[ACM] Assistant result capture failed:", error));
 			retry_preserve_last = false;
 		}
 		if(localsettings.beep_notify_mode==1 || localsettings.beep_notify_mode==3)
@@ -40949,7 +41679,7 @@ function MCPToolCatalogStatus() {
 		</div>
 		<h3>Context Focus</h3>
 		<div class="settinglabel">
-			<div class="justifyleft">Context Focus mode <span class="helpicon">?<span class="helptext">Disabled preserves the normal full-context behavior. Automatic offloads inactive task snapshots when several tasks are present and context pressure or previous compaction cost is high. Always keeps one task's detailed transcript active once at least two tasks exist. Task state is stored in KoboldCpp-owned SQLite, independently of ContextVault.</span></span></div>
+			<div class="justifyleft">Context Focus mode <span class="helpicon">?<span class="helptext">Disabled preserves the normal full-context behavior. Automatic uses model-authored task plans and offloads completed steps that the model designates as summary/reference handoff when context pressure reaches the configured threshold. The model declares single-step versus multi-step work and predecessor dependencies; Lite enforces dependency order. Always applies the same model-directed focus policy without waiting for the automatic threshold. Task state is stored in KoboldCpp-owned SQLite, independently of ContextVault.</span></span></div>
 			<select title="Context Focus Mode" id="context_focus_mode" class="form-control push-right" style="max-width:190px">
 				<option value="disabled">Disabled</option>
 				<option value="automatic">Automatic</option>
@@ -40957,7 +41687,7 @@ function MCPToolCatalogStatus() {
 			</select>
 		</div>
 		<div class="settinglabel">
-			<div class="justifyleft">Automatic activation threshold (%) <span class="helpicon">?<span class="helptext">Automatic mode requires at least three tasks and activates at this context utilization threshold, or when the previous compaction was unusually expensive. Default: 75%.</span></span></div>
+			<div class="justifyleft">Automatic activation threshold (%) <span class="helpicon">?<span class="helptext">Automatic mode activates at this context utilization threshold. The model determines task granularity, dependencies, and which completed steps can be represented by a summary or durable reference. Default: 75%.</span></span></div>
 			<input title="Context Focus Activation Threshold" type="number" id="context_focus_activation_threshold" class="form-control push-right" min="50" max="90" step="1" style="max-width:90px">
 		</div>
 		<div class="settinglabel">
@@ -40978,7 +41708,7 @@ function MCPToolCatalogStatus() {
 			<div class="justifyleft">Restore previously offloaded shared memory separately</div>
 			<button type="button" id="context_focus_restore_shared" class="btn btn-primary push-right" onclick="context_focus_restore_shared_memory_ui()">Restore shared memory</button>
 		</div>
-		<div class="settinglabel"><div class="justifyleft">Context Focus offloads inactive task snapshots and non-active transcript history only after durable verification. The full conversation archive remains unchanged. Unclassified history is preserved in an independently recoverable transcript archive.</div></div>
+		<div class="settinglabel"><div class="justifyleft">Context Focus offloads only model-designated completed work steps after durable verification. Each step retains its dependency metadata, handoff summary/reference, and restorable transcript. The model may classify work as single-step or multi-step and may revise a plan as new information arrives. The full source transcript remains recoverable independently of ContextVault.</div></div>
 		<h3>Server-wide compaction artifact lifecycle</h3>
 		<div class="settinglabel">
 			<div class="justifyleft">Age threshold before artifacts become stale (days) <span class="helpicon">?<span class="helptext">Global setting stored on the KoboldCpp server and shared by all Lite sessions/projects. Minimum: 1 day. Default: 30 days. The 24-hour minimum is also enforced by the backend.</span></span></div>
