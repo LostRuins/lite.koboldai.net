@@ -4732,6 +4732,17 @@ Current version indicated by LITEVER below.
 		mcp_tool_catalog_negative_cache_enabled: true, //cache successful full-scan misses
 		mcp_tool_catalog_negative_cache_seconds: 600, //successful negative lookup TTL
 		mcp_tool_catalog_failure_cooldown_seconds: 60, //0 disables failed-discovery throttling
+		// Persistent MCP cache ceilings. Set any individual value <= 0 for no limit.
+		mcp_tool_catalog_cache_max_persisted_bytes: 8 * 1024 * 1024,
+		mcp_tool_catalog_cache_max_provider_bytes: 4 * 1024 * 1024,
+		mcp_tool_catalog_cache_max_persisted_providers: 64,
+		mcp_tool_catalog_cache_max_persisted_tools: 4096,
+		mcp_tool_catalog_cache_max_tools_per_provider: 2048,
+		mcp_tool_catalog_cache_max_lookup_cache_bytes: 512 * 1024,
+		mcp_tool_catalog_cache_max_lookup_item_bytes: 16 * 1024,
+		mcp_tool_catalog_cache_max_lookup_entries: 256,
+		mcp_tool_catalog_cache_max_rollover_snapshots: 8,
+		mcp_tool_catalog_cache_max_settings_mirror_bytes: 1024 * 1024,
 		cached_mcp_tools: {}, //key is url, value is tools array
 		disabled_mcp_tools: [], //maintain a list of unwanted tools that was deselected
 		max_display_chars: 0, //unlimited. otherwise, char limit for rendering
@@ -12216,18 +12227,20 @@ const MCP_CATALOG_MAX_SCHEMA_CHARS_DEFAULT = 40000;
 const MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT = 12000;
 // Persistent catalog limits are separate from the per-generation prompt budget.
 // Whole provider catalogs are retained or omitted; schemas are never truncated.
-const MCP_CATALOG_MAX_PERSISTED_BYTES = 8 * 1024 * 1024;
-const MCP_CATALOG_MAX_PROVIDER_BYTES = 4 * 1024 * 1024;
-const MCP_CATALOG_MAX_PERSISTED_PROVIDERS = 64;
-const MCP_CATALOG_MAX_PERSISTED_TOOLS = 4096;
-const MCP_CATALOG_MAX_TOOLS_PER_PROVIDER = 2048;
-const MCP_CATALOG_MAX_LOOKUP_CACHE_BYTES = 512 * 1024;
-const MCP_CATALOG_MAX_LOOKUP_ITEM_BYTES = 16 * 1024;
-const MCP_CATALOG_MAX_LOOKUP_ENTRIES = 256;
-const MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS = 8;
-// The settings/localStorage mirror has a smaller ceiling than IndexedDB so
-// catalog growth cannot consume the browser's entire settings quota.
-const MCP_CATALOG_MAX_SETTINGS_MIRROR_BYTES = 1024 * 1024;
+// Defaults preserve the initial safeguards, but every ceiling is operator-
+// configurable. An explicit value <= 0 disables that ceiling independently.
+const MCP_CATALOG_CACHE_LIMIT_FIELDS = [
+	{ setting: "mcp_tool_catalog_cache_max_persisted_bytes", input: "mcp_cache_max_persisted_bytes", fallback: 8 * 1024 * 1024, label: "Persistent catalog bytes" },
+	{ setting: "mcp_tool_catalog_cache_max_provider_bytes", input: "mcp_cache_max_provider_bytes", fallback: 4 * 1024 * 1024, label: "Provider catalog bytes" },
+	{ setting: "mcp_tool_catalog_cache_max_persisted_providers", input: "mcp_cache_max_persisted_providers", fallback: 64, label: "Persisted providers" },
+	{ setting: "mcp_tool_catalog_cache_max_persisted_tools", input: "mcp_cache_max_persisted_tools", fallback: 4096, label: "Persisted tools" },
+	{ setting: "mcp_tool_catalog_cache_max_tools_per_provider", input: "mcp_cache_max_tools_per_provider", fallback: 2048, label: "Tools per provider" },
+	{ setting: "mcp_tool_catalog_cache_max_lookup_cache_bytes", input: "mcp_cache_max_lookup_cache_bytes", fallback: 512 * 1024, label: "Lookup cache bytes" },
+	{ setting: "mcp_tool_catalog_cache_max_lookup_item_bytes", input: "mcp_cache_max_lookup_item_bytes", fallback: 16 * 1024, label: "Lookup item bytes" },
+	{ setting: "mcp_tool_catalog_cache_max_lookup_entries", input: "mcp_cache_max_lookup_entries", fallback: 256, label: "Lookup entries" },
+	{ setting: "mcp_tool_catalog_cache_max_rollover_snapshots", input: "mcp_cache_max_rollover_snapshots", fallback: 8, label: "Rollover snapshots" },
+	{ setting: "mcp_tool_catalog_cache_max_settings_mirror_bytes", input: "mcp_cache_max_settings_mirror_bytes", fallback: 1024 * 1024, label: "Settings mirror bytes" }
+];
 var mcp_tool_catalog_data = null;
 var mcp_tool_catalog_loaded = false;
 var mcp_tool_catalog_load_promise = null;
@@ -12243,6 +12256,30 @@ function MCPToolCatalogSettingNumber(name, fallback, minimum, maximum) {
 	const raw = Number(localsettings && localsettings[name]);
 	if (!Number.isFinite(raw)) return fallback;
 	return Math.max(minimum, Math.min(maximum, Math.floor(raw)));
+}
+function MCPToolCatalogCacheLimitValue(name, fallback) {
+	const raw = localsettings && localsettings[name];
+	if (raw === undefined || raw === null || raw === "") return fallback;
+	const value = Number(raw);
+	return Number.isFinite(value) && Number.isInteger(value) ? value : fallback;
+}
+function MCPToolCatalogCacheLimit(name, fallback) {
+	const value = MCPToolCatalogCacheLimitValue(name, fallback);
+	return value <= 0 ? null : value;
+}
+function MCPToolCatalogCacheLimits() {
+	return {
+		maxBytes: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_persisted_bytes", 8 * 1024 * 1024),
+		maxProviderBytes: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_provider_bytes", 4 * 1024 * 1024),
+		maxProviders: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_persisted_providers", 64),
+		maxTools: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_persisted_tools", 4096),
+		maxToolsPerProvider: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_tools_per_provider", 2048),
+		maxLookupCacheBytes: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_lookup_cache_bytes", 512 * 1024),
+		maxLookupItemBytes: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_lookup_item_bytes", 16 * 1024),
+		maxLookupEntries: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_lookup_entries", 256),
+		maxRolloverSnapshots: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_rollover_snapshots", 8),
+		maxSettingsMirrorBytes: MCPToolCatalogCacheLimit("mcp_tool_catalog_cache_max_settings_mirror_bytes", 1024 * 1024)
+	};
 }
 function MCPToolCatalogEnabled() {
 	return !!(localsettings && localsettings.mcp_tool_catalog_enabled !== false);
@@ -12267,7 +12304,7 @@ function MCPToolCatalogAutoDiscoverEnabled() {
 }
 function MCPToolCatalogUpdateSettingsUI() {
 	const enabled = !!document.getElementById("mcp_tool_catalog_enabled")?.checked;
-	for (const id of ["mcp_tool_catalog_discover_missing", "mcp_tool_catalog_max_exposed_tools", "mcp_tool_catalog_max_schema_chars", "mcp_tool_catalog_task_text_chars", "mcp_tool_catalog_max_discovery_pages", "mcp_tool_catalog_negative_cache_enabled", "mcp_tool_catalog_failure_cooldown_seconds"]) {
+	for (const id of ["mcp_tool_catalog_discover_missing", "mcp_tool_catalog_max_exposed_tools", "mcp_tool_catalog_max_schema_chars", "mcp_tool_catalog_task_text_chars", "mcp_tool_catalog_max_discovery_pages", "mcp_tool_catalog_negative_cache_enabled", "mcp_tool_catalog_failure_cooldown_seconds", ...MCP_CATALOG_CACHE_LIMIT_FIELDS.map(field => field.input)]) {
 		const control = document.getElementById(id);
 		if (control) control.disabled = !enabled;
 	}
@@ -12298,7 +12335,8 @@ function MCPToolCatalogRenderSettingsStatus() {
 	const injection = status.schema_injection_enabled ? "Schema injection: On" : "Schema injection: Off";
 	const negative = status.negative_cache_enabled ? "Negative cache: " + status.negative_cache_seconds + "s" : "Negative cache: Off";
 	const cooldown = status.failure_cooldown_seconds > 0 ? "Failure cooldown: " + status.failure_cooldown_seconds + "s" : "Failure cooldown: Off";
-	const persisted = "Persistent cache: " + (status.persisted_cache_bytes || 0).toLocaleString() + "/" + status.max_persisted_cache_bytes.toLocaleString() + " bytes";
+	const persistedLimit = status.max_persisted_cache_bytes === null ? "unlimited" : status.max_persisted_cache_bytes.toLocaleString() + " bytes";
+	const persisted = "Persistent cache: " + (status.persisted_cache_bytes || 0).toLocaleString() + "/" + persistedLimit;
 	const omitted = status.omitted_provider_count ? " · " + status.omitted_provider_count + " provider catalog(s) require rediscovery" : "";
 	target.textContent = "Persistent catalog: " + state + " · " + detail + " · " + injection + " · " + negative + " · " + cooldown + " · " + persisted + omitted + (status.cache_error ? " · Cache warning: " + status.cache_error : "");
 }
@@ -12432,6 +12470,7 @@ function MCPToolCatalogUtf8Bytes(value) {
 
 function MCPToolCatalogBoundLookupCaches(missingLookups, failedLookups) {
 	const now = Date.now();
+	const limits = MCPToolCatalogCacheLimits();
 	const negativeTtlMs = (localsettings.mcp_tool_catalog_negative_cache_enabled !== false)
 		? MCPToolCatalogSettingNumber("mcp_tool_catalog_negative_cache_seconds", 600, 1, 86400) * 1000 : 0;
 	const failureTtlMs = MCPToolCatalogSettingNumber("mcp_tool_catalog_failure_cooldown_seconds", 60, 0, 3600) * 1000;
@@ -12445,7 +12484,7 @@ function MCPToolCatalogBoundLookupCaches(missingLookups, failedLookups) {
 			const attemptedAt = Number(value.attempted_at || 0);
 			if (!Number.isFinite(attemptedAt) || attemptedAt <= 0 || now - attemptedAt >= ttlMs) continue;
 			const itemBytes = MCPToolCatalogUtf8Bytes(JSON.stringify(value));
-			if (itemBytes > MCP_CATALOG_MAX_LOOKUP_ITEM_BYTES) continue;
+			if (limits.maxLookupItemBytes !== null && itemBytes > limits.maxLookupItemBytes) continue;
 			candidates.push({ kind, key, value, attemptedAt, itemBytes });
 		}
 	}
@@ -12454,7 +12493,8 @@ function MCPToolCatalogBoundLookupCaches(missingLookups, failedLookups) {
 	let totalBytes = 0;
 	let totalEntries = 0;
 	for (const item of candidates) {
-		if (totalEntries >= MCP_CATALOG_MAX_LOOKUP_ENTRIES || totalBytes + item.itemBytes > MCP_CATALOG_MAX_LOOKUP_CACHE_BYTES) break;
+		if (limits.maxLookupEntries !== null && totalEntries >= limits.maxLookupEntries) break;
+		if (limits.maxLookupCacheBytes !== null && totalBytes + item.itemBytes > limits.maxLookupCacheBytes) continue;
 		result[item.kind === "missing" ? "missing_lookups" : "failed_lookups"][item.key] = item.value;
 		totalBytes += item.itemBytes;
 		totalEntries++;
@@ -12462,7 +12502,8 @@ function MCPToolCatalogBoundLookupCaches(missingLookups, failedLookups) {
 	return result;
 }
 
-function MCPToolCatalogBoundProviderRecords(records, payloadBuilder, maxBytes = MCP_CATALOG_MAX_PERSISTED_BYTES, maxProviderBytes = MCP_CATALOG_MAX_PROVIDER_BYTES) {
+function MCPToolCatalogBoundProviderRecords(records, payloadBuilder, overrides = {}) {
+	const limits = { ...MCPToolCatalogCacheLimits(), ...(overrides || {}) };
 	const ordered = (records || []).slice().sort((a, b) => {
 		if (a.priority !== b.priority) return b.priority - a.priority;
 		if (a.last_discovered_at !== b.last_discovered_at) return b.last_discovered_at - a.last_discovered_at;
@@ -12484,18 +12525,19 @@ function MCPToolCatalogBoundProviderRecords(records, payloadBuilder, maxBytes = 
 		});
 	};
 	for (const item of ordered) {
-		if (selected.length >= MCP_CATALOG_MAX_PERSISTED_PROVIDERS) continue;
-		if (item.tool_count > MCP_CATALOG_MAX_TOOLS_PER_PROVIDER || item.tool_bytes > maxProviderBytes) continue;
+		if (limits.maxProviders !== null && selected.length >= limits.maxProviders) continue;
+		if ((limits.maxToolsPerProvider !== null && item.tool_count > limits.maxToolsPerProvider)
+			|| (limits.maxProviderBytes !== null && item.tool_bytes > limits.maxProviderBytes)) continue;
 		const selectedTools = selected.reduce((sum, entry) => sum + entry.tool_count, 0);
-		if (selectedTools + item.tool_count > MCP_CATALOG_MAX_PERSISTED_TOOLS) continue;
+		if (limits.maxTools !== null && selectedTools + item.tool_count > limits.maxTools) continue;
 		selected.push(item);
-		if (MCPToolCatalogUtf8Bytes(JSON.stringify(makePayload())) > maxBytes) selected.pop();
+		if (limits.maxBytes !== null && MCPToolCatalogUtf8Bytes(JSON.stringify(makePayload())) > limits.maxBytes) selected.pop();
 	}
 	let payload = makePayload();
 	// Reserve room for the complete omitted-provider index and metadata. If that
 	// alone pushes the object over budget, evict the least-recently-discovered
 	// whole provider catalog rather than cutting an individual schema.
-	while (selected.length && MCPToolCatalogUtf8Bytes(JSON.stringify(payload)) > maxBytes) {
+	while (limits.maxBytes !== null && selected.length && MCPToolCatalogUtf8Bytes(JSON.stringify(payload)) > limits.maxBytes) {
 		selected.pop();
 		payload = makePayload();
 	}
@@ -12541,10 +12583,14 @@ function MCPToolCatalogProviderRecords(providers, keyMode) {
 
 function MCPToolCatalogBoundProviderView(providers) {
 	const records = MCPToolCatalogProviderRecords(providers, "url");
+	const limits = MCPToolCatalogCacheLimits();
 	const bounded = MCPToolCatalogBoundProviderRecords(records, (providerMap, omitted, counts) => ({
 		providers: providerMap,
 		cache_limits: { ...counts, omitted_provider_ids: omitted }
-	}), MCP_CATALOG_MAX_SETTINGS_MIRROR_BYTES, MCP_CATALOG_MAX_SETTINGS_MIRROR_BYTES);
+	}), {
+		maxBytes: limits.maxSettingsMirrorBytes,
+		maxProviderBytes: limits.maxSettingsMirrorBytes
+	});
 	return bounded.providers;
 }
 
@@ -12554,6 +12600,7 @@ function MCPToolCatalogBuildPersistentCache(providers) {
 		(mcp_tool_catalog_data && mcp_tool_catalog_data.failed_lookups) || {}
 	);
 	const records = MCPToolCatalogProviderRecords(providers, "provider_id");
+	const limits = MCPToolCatalogCacheLimits();
 	const bounded = MCPToolCatalogBoundProviderRecords(records, (providerMap, omitted, counts) => ({
 		schema_version: MCP_CATALOG_SCHEMA_FORMAT,
 		catalog_revision: Number((mcp_tool_catalog_data && mcp_tool_catalog_data.catalog_revision) || 0) + 1,
@@ -12561,8 +12608,17 @@ function MCPToolCatalogBuildPersistentCache(providers) {
 		providers: providerMap,
 		missing_lookups: lookupCaches.missing_lookups,
 		failed_lookups: lookupCaches.failed_lookups,
-		cache_limits: { ...counts, omitted_provider_ids: omitted, max_bytes: MCP_CATALOG_MAX_PERSISTED_BYTES, serialized_bytes: 8888888 }
-	}));
+		cache_limits: {
+			...counts,
+			omitted_provider_ids: omitted,
+			max_bytes: limits.maxBytes,
+			max_provider_bytes: limits.maxProviderBytes,
+			max_providers: limits.maxProviders,
+			max_tools: limits.maxTools,
+			max_tools_per_provider: limits.maxToolsPerProvider,
+			serialized_bytes: 8888888
+		}
+	}), limits);
 	let exactBytes = bounded.serialized_bytes;
 	for (let pass = 0; pass < 3; pass++) {
 		bounded.payload.cache_limits.serialized_bytes = exactBytes;
@@ -12572,7 +12628,7 @@ function MCPToolCatalogBuildPersistentCache(providers) {
 		exactBytes = measuredBytes;
 	}
 	bounded.serialized_bytes = exactBytes;
-	if (MCPToolCatalogUtf8Bytes(bounded.serialized) > MCP_CATALOG_MAX_PERSISTED_BYTES) throw new Error("Bounded MCP catalog unexpectedly exceeded its persistent storage ceiling.");
+	if (limits.maxBytes !== null && MCPToolCatalogUtf8Bytes(bounded.serialized) > limits.maxBytes) throw new Error("Bounded MCP catalog unexpectedly exceeded its configured persistent storage limit.");
 	return bounded;
 }
 
@@ -12804,6 +12860,7 @@ async function MCPToolCatalogDeleteStoredKey(key) {
 }
 
 async function MCPToolCatalogRetainRolloverSnapshots() {
+	const maxSnapshots = MCPToolCatalogCacheLimits().maxRolloverSnapshots;
 	const candidates = new Map();
 	const addCandidate = (key, raw) => {
 		if (!key || !key.startsWith(MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX) || key.endsWith("__index")) return;
@@ -12836,10 +12893,14 @@ async function MCPToolCatalogRetainRolloverSnapshots() {
 		} finally { db.close(); }
 	}
 	const ordered = [...candidates.values()].sort((a, b) => b.created - a.created || b.key.localeCompare(a.key));
-	for (const old of ordered.slice(MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS)) {
-		await MCPToolCatalogDeleteStoredKey(old.key);
+	let deleted = 0;
+	if (maxSnapshots !== null) {
+		for (const old of ordered.slice(maxSnapshots)) {
+			await MCPToolCatalogDeleteStoredKey(old.key);
+			deleted++;
+		}
 	}
-	return { retained: Math.min(ordered.length, MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS), deleted: Math.max(0, ordered.length - MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS) };
+	return { retained: ordered.length - deleted, deleted, max_snapshots: maxSnapshots };
 }
 
 function MCPToolCatalogCountTools(providers) {
@@ -12923,6 +12984,7 @@ async function MCPToolCatalogCaptureRolloverSnapshot(sessionId) {
 	}
 
 	const records = MCPToolCatalogProviderRecords(providers, "url");
+	const limits = MCPToolCatalogCacheLimits();
 	const snapshotBounded = MCPToolCatalogBoundProviderRecords(records, (providerMap, omitted, counts) => ({
 		schema_version: 1,
 		session_id: String(sessionId || ""),
@@ -12934,8 +12996,17 @@ async function MCPToolCatalogCaptureRolloverSnapshot(sessionId) {
 		providers: providerMap,
 		omitted_provider_ids: omitted,
 		disabled_tool_names: disabled,
-		cache_limits: { ...counts, omitted_provider_ids: omitted, max_bytes: MCP_CATALOG_MAX_PERSISTED_BYTES, serialized_bytes: 8888888 }
-	}));
+		cache_limits: {
+			...counts,
+			omitted_provider_ids: omitted,
+			max_bytes: limits.maxBytes,
+			max_provider_bytes: limits.maxProviderBytes,
+			max_providers: limits.maxProviders,
+			max_tools: limits.maxTools,
+			max_tools_per_provider: limits.maxToolsPerProvider,
+			serialized_bytes: 8888888
+		}
+	}), limits);
 	const snapshot = snapshotBounded.payload;
 	let snapshotBytes = snapshotBounded.serialized_bytes;
 	let serialized = "";
@@ -12946,7 +13017,7 @@ async function MCPToolCatalogCaptureRolloverSnapshot(sessionId) {
 		if (measuredBytes === snapshotBytes) break;
 		snapshotBytes = measuredBytes;
 	}
-	if (MCPToolCatalogUtf8Bytes(serialized) > MCP_CATALOG_MAX_PERSISTED_BYTES) throw new Error("Bounded MCP rollover snapshot unexpectedly exceeded its storage ceiling.");
+	if (limits.maxBytes !== null && MCPToolCatalogUtf8Bytes(serialized) > limits.maxBytes) throw new Error("Bounded MCP rollover snapshot unexpectedly exceeded its configured storage limit.");
 	const key = MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX + String(sessionId || "current");
 	await indexeddb_save(key, serialized, true);
 	const readback = await indexeddb_load(key, null);
@@ -13601,6 +13672,7 @@ function MCPToolCatalogRefreshOneProvider(url, config) {
 }
 async function MCPToolCatalogListProviderTools(mcp_client) {
 	if (!mcp_client || typeof mcp_client.request !== "function") throw new Error("MCP initialization returned no usable request client");
+	const limits = MCPToolCatalogCacheLimits();
 	const collected = new Map();
 	let collectedBytes = 0;
 	let cursor = null;
@@ -13638,8 +13710,13 @@ async function MCPToolCatalogListProviderTools(mcp_client) {
 			const previousBytes = previous ? MCPToolCatalogUtf8Bytes(JSON.stringify(previous)) : 0;
 			const uniqueCount = collected.size + (previous ? 0 : 1);
 			const adjustedBytes = collectedBytes - previousBytes + candidateBytes;
-			if (uniqueCount > MCP_CATALOG_MAX_TOOLS_PER_PROVIDER || adjustedBytes > MCP_CATALOG_MAX_PROVIDER_BYTES) {
-				throw new Error("MCP provider catalog exceeds the per-provider discovery ceiling (" + MCP_CATALOG_MAX_TOOLS_PER_PROVIDER + " tools or " + MCP_CATALOG_MAX_PROVIDER_BYTES + " bytes). No partial catalog was accepted.");
+			const toolLimitExceeded = limits.maxToolsPerProvider !== null && uniqueCount > limits.maxToolsPerProvider;
+			const byteLimitExceeded = limits.maxProviderBytes !== null && adjustedBytes > limits.maxProviderBytes;
+			if (toolLimitExceeded || byteLimitExceeded) {
+				const constraints = [];
+				if (toolLimitExceeded) constraints.push(limits.maxToolsPerProvider + " tools");
+				if (byteLimitExceeded) constraints.push(limits.maxProviderBytes + " bytes");
+				throw new Error("MCP provider catalog exceeds its configured per-provider discovery limit (" + constraints.join(" or ") + "). No partial catalog was accepted.");
 			}
 			collected.set(name, candidate);
 			collectedBytes = adjustedBytes;
@@ -14586,6 +14663,7 @@ async function MCPSourceRetrieve(args) {
 
 function MCPToolCatalogStatus() {
 	const providers = MCPToolCatalogCurrentProviders() || {};
+	const cacheLimits = MCPToolCatalogCacheLimits();
 	const output = Object.entries(providers).map(([url, entry]) => ({
 		provider_id: MCPToolCatalogProviderId(url),
 		server_identity: MCPToolCatalogProviderIdentity(url),
@@ -14611,12 +14689,17 @@ function MCPToolCatalogStatus() {
 		provider_count: output.length,
 		tool_count: output.reduce((sum, item) => sum + item.tool_count, 0),
 		persisted_cache_bytes: Number(mcp_tool_catalog_data && mcp_tool_catalog_data.cache_limits && mcp_tool_catalog_data.cache_limits.serialized_bytes || 0),
-		max_persisted_cache_bytes: MCP_CATALOG_MAX_PERSISTED_BYTES,
+		max_persisted_cache_bytes: cacheLimits.maxBytes,
 		omitted_provider_count: (mcp_tool_catalog_data && mcp_tool_catalog_data.cache_limits && Array.isArray(mcp_tool_catalog_data.cache_limits.omitted_provider_ids) ? mcp_tool_catalog_data.cache_limits.omitted_provider_ids.length : 0),
-		max_persisted_providers: MCP_CATALOG_MAX_PERSISTED_PROVIDERS,
-		max_persisted_tools: MCP_CATALOG_MAX_PERSISTED_TOOLS,
-		max_provider_tools: MCP_CATALOG_MAX_TOOLS_PER_PROVIDER,
-		max_rollover_snapshots: MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS,
+		max_persisted_providers: cacheLimits.maxProviders,
+		max_persisted_tools: cacheLimits.maxTools,
+		max_provider_tools: cacheLimits.maxToolsPerProvider,
+		max_provider_bytes: cacheLimits.maxProviderBytes,
+		max_lookup_cache_bytes: cacheLimits.maxLookupCacheBytes,
+		max_lookup_item_bytes: cacheLimits.maxLookupItemBytes,
+		max_lookup_entries: cacheLimits.maxLookupEntries,
+		max_settings_mirror_bytes: cacheLimits.maxSettingsMirrorBytes,
+		max_rollover_snapshots: cacheLimits.maxRolloverSnapshots,
 		providers: output,
 		cache_error: mcp_tool_catalog_last_error
 	};
@@ -23967,6 +24050,10 @@ function MCPToolCatalogStatus() {
 		document.getElementById("mcp_tool_catalog_negative_cache_enabled").checked = localsettings.mcp_tool_catalog_negative_cache_enabled !== false;
 		document.getElementById("mcp_tool_catalog_negative_cache_seconds").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_negative_cache_seconds", 600, 1, 86400);
 		document.getElementById("mcp_tool_catalog_failure_cooldown_seconds").value = MCPToolCatalogSettingNumber("mcp_tool_catalog_failure_cooldown_seconds", 60, 0, 3600);
+		for (const field of MCP_CATALOG_CACHE_LIMIT_FIELDS) {
+			const control = document.getElementById(field.input);
+			if (control) control.value = MCPToolCatalogCacheLimitValue(field.setting, field.fallback);
+		}
 		MCPToolCatalogUpdateSettingsUI();
 		document.getElementById("enable_tool_use").checked = localsettings.enable_tool_use;
 		document.getElementById("tools_auto_exec").checked = localsettings.tools_auto_exec;
@@ -24930,6 +25017,21 @@ function MCPToolCatalogStatus() {
 		const catalogMaxPages = parseInt(document.getElementById("mcp_tool_catalog_max_discovery_pages").value, 10);
 		const catalogNegativeCacheSeconds = parseInt(document.getElementById("mcp_tool_catalog_negative_cache_seconds").value, 10);
 		const catalogFailureCooldownSeconds = parseInt(document.getElementById("mcp_tool_catalog_failure_cooldown_seconds").value, 10);
+		const cacheLimitValues = {};
+		let invalidCacheLimit = null;
+		for (const field of MCP_CATALOG_CACHE_LIMIT_FIELDS) {
+			const raw = document.getElementById(field.input)?.value;
+			const value = raw === undefined || raw === "" ? NaN : Number(raw);
+			if (!Number.isFinite(value) || !Number.isInteger(value)) {
+				invalidCacheLimit = field.label;
+				break;
+			}
+			cacheLimitValues[field.setting] = value;
+		}
+		if (invalidCacheLimit) {
+			msgbox("Invalid persistent-cache limit for " + invalidCacheLimit + ". Enter any whole number; zero or a negative value disables that limit.", "Invalid Settings");
+			return;
+		}
 		if (!Number.isInteger(catalogMaxTools) || catalogMaxTools < 1 || catalogMaxTools > 128 || !Number.isInteger(catalogMaxSchemaChars) || catalogMaxSchemaChars < 4000 || catalogMaxSchemaChars > 200000 || !Number.isInteger(catalogTaskTextChars) || catalogTaskTextChars < 1000 || catalogTaskTextChars > 50000 || !Number.isInteger(catalogMaxPages) || catalogMaxPages < 1 || catalogMaxPages > 500 || !Number.isInteger(catalogNegativeCacheSeconds) || catalogNegativeCacheSeconds < 1 || catalogNegativeCacheSeconds > 86400 || !Number.isInteger(catalogFailureCooldownSeconds) || catalogFailureCooldownSeconds < 0 || catalogFailureCooldownSeconds > 3600) {
 			msgbox("Invalid MCP catalog settings. Tool count must be 1–128, schema budget 4,000–200,000 characters, matching buffer 1,000–50,000 characters, discovery pages 1–500, negative-cache TTL 1–86,400 seconds, and failure cooldown 0–3,600 seconds.", "Invalid Settings");
 			return;
@@ -24947,6 +25049,7 @@ function MCPToolCatalogStatus() {
 		localsettings.mcp_tool_catalog_negative_cache_enabled = document.getElementById("mcp_tool_catalog_negative_cache_enabled").checked;
 		localsettings.mcp_tool_catalog_negative_cache_seconds = catalogNegativeCacheSeconds;
 		localsettings.mcp_tool_catalog_failure_cooldown_seconds = catalogFailureCooldownSeconds;
+		for (const field of MCP_CATALOG_CACHE_LIMIT_FIELDS) localsettings[field.setting] = cacheLimitValues[field.setting];
 		if ((previousNegativeCacheEnabled && !localsettings.mcp_tool_catalog_negative_cache_enabled) || (previousFailureCooldownSeconds > 0 && catalogFailureCooldownSeconds === 0)) {
 			void MCPToolCatalogClearResolverLookupCaches(
 				previousNegativeCacheEnabled && !localsettings.mcp_tool_catalog_negative_cache_enabled,
@@ -40723,6 +40826,18 @@ function MCPToolCatalogStatus() {
 							<div class="justifyleft">Failed discovery retry delay (seconds) <span class="helpicon">?<span class="helptext">After a provider discovery failure, suppress another automatic attempt for this many seconds (0–3,600). Set to 0 to disable failure rate limiting. Forced refresh always bypasses this delay.</span></span></div>
 							<input title="MCP Discovery Failure Cooldown" type="number" id="mcp_tool_catalog_failure_cooldown_seconds" class="form-control push-right mcp-catalog-number" min="0" max="3600" step="5">
 						</div>
+						<h4>Persistent cache and rollover limits</h4>
+						<div class="settinglabel"><div class="justifyleft">Persistent catalog maximum bytes</div><input title="Persistent MCP catalog maximum bytes" type="number" id="mcp_cache_max_persisted_bytes" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Maximum bytes per provider catalog</div><input title="MCP provider catalog maximum bytes" type="number" id="mcp_cache_max_provider_bytes" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Maximum persisted providers</div><input title="Maximum persisted MCP providers" type="number" id="mcp_cache_max_persisted_providers" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Maximum persisted tools</div><input title="Maximum persisted MCP tools" type="number" id="mcp_cache_max_persisted_tools" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Maximum tools per provider</div><input title="Maximum MCP tools per provider" type="number" id="mcp_cache_max_tools_per_provider" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Lookup-cache maximum bytes</div><input title="MCP lookup cache maximum bytes" type="number" id="mcp_cache_max_lookup_cache_bytes" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Maximum bytes per lookup-cache item</div><input title="MCP lookup cache item maximum bytes" type="number" id="mcp_cache_max_lookup_item_bytes" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Maximum lookup-cache entries</div><input title="Maximum MCP lookup-cache entries" type="number" id="mcp_cache_max_lookup_entries" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Maximum retained rollover snapshots</div><input title="Maximum MCP rollover snapshots" type="number" id="mcp_cache_max_rollover_snapshots" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel"><div class="justifyleft">Settings mirror maximum bytes</div><input title="MCP settings mirror maximum bytes" type="number" id="mcp_cache_max_settings_mirror_bytes" class="form-control push-right mcp-catalog-number" step="1"></div>
+						<div class="settinglabel" style="font-size:11px;opacity:0.8;">Each persistent-cache limit is independently configurable. Enter any whole number; set it to 0 or a negative value for unlimited. Values are not capped by Lite. These limits apply to persisted copies, not the in-memory provider routing catalog.</div>
 						<style>
 							.mcp-catalog-number { width: 12em !important; min-width: 12em; max-width: 12em; flex: 0 0 12em; text-align: right; box-sizing: border-box; }
 						</style>
