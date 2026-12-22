@@ -12214,6 +12214,20 @@ const MCP_SOURCE_RETRIEVE_LEGACY_NAME = "koboldai_internal_source_retrieve"; // 
 const MCP_CATALOG_MAX_EXPOSED_TOOLS_DEFAULT = 32;
 const MCP_CATALOG_MAX_SCHEMA_CHARS_DEFAULT = 40000;
 const MCP_CATALOG_TASK_TEXT_CHARS_DEFAULT = 12000;
+// Persistent catalog limits are separate from the per-generation prompt budget.
+// Whole provider catalogs are retained or omitted; schemas are never truncated.
+const MCP_CATALOG_MAX_PERSISTED_BYTES = 8 * 1024 * 1024;
+const MCP_CATALOG_MAX_PROVIDER_BYTES = 4 * 1024 * 1024;
+const MCP_CATALOG_MAX_PERSISTED_PROVIDERS = 64;
+const MCP_CATALOG_MAX_PERSISTED_TOOLS = 4096;
+const MCP_CATALOG_MAX_TOOLS_PER_PROVIDER = 2048;
+const MCP_CATALOG_MAX_LOOKUP_CACHE_BYTES = 512 * 1024;
+const MCP_CATALOG_MAX_LOOKUP_ITEM_BYTES = 16 * 1024;
+const MCP_CATALOG_MAX_LOOKUP_ENTRIES = 256;
+const MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS = 8;
+// The settings/localStorage mirror has a smaller ceiling than IndexedDB so
+// catalog growth cannot consume the browser's entire settings quota.
+const MCP_CATALOG_MAX_SETTINGS_MIRROR_BYTES = 1024 * 1024;
 var mcp_tool_catalog_data = null;
 var mcp_tool_catalog_loaded = false;
 var mcp_tool_catalog_load_promise = null;
@@ -12284,7 +12298,9 @@ function MCPToolCatalogRenderSettingsStatus() {
 	const injection = status.schema_injection_enabled ? "Schema injection: On" : "Schema injection: Off";
 	const negative = status.negative_cache_enabled ? "Negative cache: " + status.negative_cache_seconds + "s" : "Negative cache: Off";
 	const cooldown = status.failure_cooldown_seconds > 0 ? "Failure cooldown: " + status.failure_cooldown_seconds + "s" : "Failure cooldown: Off";
-	target.textContent = "Persistent catalog: " + state + " · " + detail + " · " + injection + " · " + negative + " · " + cooldown + (status.cache_error ? " · Cache warning: " + status.cache_error : "");
+	const persisted = "Persistent cache: " + (status.persisted_cache_bytes || 0).toLocaleString() + "/" + status.max_persisted_cache_bytes.toLocaleString() + " bytes";
+	const omitted = status.omitted_provider_count ? " · " + status.omitted_provider_count + " provider catalog(s) require rediscovery" : "";
+	target.textContent = "Persistent catalog: " + state + " · " + detail + " · " + injection + " · " + negative + " · " + cooldown + " · " + persisted + omitted + (status.cache_error ? " · Cache warning: " + status.cache_error : "");
 }
 
 function MCPToolCatalogClone(value) {
@@ -12408,32 +12424,165 @@ function MCPToolCatalogCurrentProviders() {
 	return merged;
 }
 
+function MCPToolCatalogUtf8Bytes(value) {
+	const text = String(value == null ? "" : value);
+	if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(text).length;
+	return unescape(encodeURIComponent(text)).length;
+}
+
+function MCPToolCatalogBoundLookupCaches(missingLookups, failedLookups) {
+	const now = Date.now();
+	const negativeTtlMs = (localsettings.mcp_tool_catalog_negative_cache_enabled !== false)
+		? MCPToolCatalogSettingNumber("mcp_tool_catalog_negative_cache_seconds", 600, 1, 86400) * 1000 : 0;
+	const failureTtlMs = MCPToolCatalogSettingNumber("mcp_tool_catalog_failure_cooldown_seconds", 60, 0, 3600) * 1000;
+	const candidates = [];
+	for (const [kind, source, ttlMs] of [
+		["missing", missingLookups, negativeTtlMs], ["failed", failedLookups, failureTtlMs]
+	]) {
+		if (!ttlMs || !source || typeof source !== "object") continue;
+		for (const [key, value] of Object.entries(source)) {
+			if (!value || typeof value !== "object") continue;
+			const attemptedAt = Number(value.attempted_at || 0);
+			if (!Number.isFinite(attemptedAt) || attemptedAt <= 0 || now - attemptedAt >= ttlMs) continue;
+			const itemBytes = MCPToolCatalogUtf8Bytes(JSON.stringify(value));
+			if (itemBytes > MCP_CATALOG_MAX_LOOKUP_ITEM_BYTES) continue;
+			candidates.push({ kind, key, value, attemptedAt, itemBytes });
+		}
+	}
+	candidates.sort((a, b) => b.attemptedAt - a.attemptedAt);
+	const result = { missing_lookups: {}, failed_lookups: {} };
+	let totalBytes = 0;
+	let totalEntries = 0;
+	for (const item of candidates) {
+		if (totalEntries >= MCP_CATALOG_MAX_LOOKUP_ENTRIES || totalBytes + item.itemBytes > MCP_CATALOG_MAX_LOOKUP_CACHE_BYTES) break;
+		result[item.kind === "missing" ? "missing_lookups" : "failed_lookups"][item.key] = item.value;
+		totalBytes += item.itemBytes;
+		totalEntries++;
+	}
+	return result;
+}
+
+function MCPToolCatalogBoundProviderRecords(records, payloadBuilder, maxBytes = MCP_CATALOG_MAX_PERSISTED_BYTES, maxProviderBytes = MCP_CATALOG_MAX_PROVIDER_BYTES) {
+	const ordered = (records || []).slice().sort((a, b) => {
+		if (a.priority !== b.priority) return b.priority - a.priority;
+		if (a.last_discovered_at !== b.last_discovered_at) return b.last_discovered_at - a.last_discovered_at;
+		return String(a.provider_id).localeCompare(String(b.provider_id));
+	});
+	const selected = [];
+	const allIds = ordered.map(item => item.provider_id);
+	const makePayload = () => {
+		const providerMap = {};
+		const selectedIds = new Set(selected.map(item => item.provider_id));
+		for (const item of selected) providerMap[item.key] = item.value;
+		const omitted = allIds.filter(id => !selectedIds.has(id));
+		const toolCount = selected.reduce((sum, item) => sum + item.tool_count, 0);
+		return payloadBuilder(providerMap, omitted, {
+			source_provider_count: ordered.length,
+			source_tool_count: ordered.reduce((sum, item) => sum + item.tool_count, 0),
+			saved_provider_count: selected.length,
+			saved_tool_count: toolCount
+		});
+	};
+	for (const item of ordered) {
+		if (selected.length >= MCP_CATALOG_MAX_PERSISTED_PROVIDERS) continue;
+		if (item.tool_count > MCP_CATALOG_MAX_TOOLS_PER_PROVIDER || item.tool_bytes > maxProviderBytes) continue;
+		const selectedTools = selected.reduce((sum, entry) => sum + entry.tool_count, 0);
+		if (selectedTools + item.tool_count > MCP_CATALOG_MAX_PERSISTED_TOOLS) continue;
+		selected.push(item);
+		if (MCPToolCatalogUtf8Bytes(JSON.stringify(makePayload())) > maxBytes) selected.pop();
+	}
+	let payload = makePayload();
+	// Reserve room for the complete omitted-provider index and metadata. If that
+	// alone pushes the object over budget, evict the least-recently-discovered
+	// whole provider catalog rather than cutting an individual schema.
+	while (selected.length && MCPToolCatalogUtf8Bytes(JSON.stringify(payload)) > maxBytes) {
+		selected.pop();
+		payload = makePayload();
+	}
+	const serialized = JSON.stringify(payload);
+	return {
+		payload,
+		providers: payload.providers,
+		omitted_provider_ids: payload.cache_limits.omitted_provider_ids,
+		tool_count: payload.cache_limits.saved_tool_count,
+		serialized_bytes: MCPToolCatalogUtf8Bytes(serialized),
+		serialized
+	};
+}
+
+function MCPToolCatalogProviderRecords(providers, keyMode) {
+	return Object.entries(providers || {}).map(([url, entry]) => {
+		const providerId = MCPToolCatalogProviderId(url);
+		const identity = MCPToolCatalogProviderIdentity(url);
+		const tools = Array.isArray(entry && entry.tools)
+			? entry.tools.map(MCPToolCatalogSanitizeToolForCatalog).filter(Boolean) : [];
+		const lastDiscoveredAt = Number(entry && entry.last_discovered_at || 0);
+		const record = {
+			discovery_status: String(entry && entry.discovery_status || (Array.isArray(entry && entry.tools) ? "complete" : "unscanned")),
+			last_discovered_at: lastDiscoveredAt,
+			last_error: String(entry && entry.last_error || "").slice(0, 1000),
+			tools
+		};
+		if (keyMode === "provider_id") {
+			record.provider_id = providerId;
+			record.server_identity = identity;
+		}
+		return {
+			key: keyMode === "provider_id" ? providerId : url,
+			provider_id: providerId,
+			last_discovered_at: lastDiscoveredAt,
+			priority: url === "custom_tools" ? Number.MAX_SAFE_INTEGER : lastDiscoveredAt,
+			tool_count: tools.length,
+			tool_bytes: MCPToolCatalogUtf8Bytes(JSON.stringify(tools)),
+			value: record
+		};
+	});
+}
+
+function MCPToolCatalogBoundProviderView(providers) {
+	const records = MCPToolCatalogProviderRecords(providers, "url");
+	const bounded = MCPToolCatalogBoundProviderRecords(records, (providerMap, omitted, counts) => ({
+		providers: providerMap,
+		cache_limits: { ...counts, omitted_provider_ids: omitted }
+	}), MCP_CATALOG_MAX_SETTINGS_MIRROR_BYTES, MCP_CATALOG_MAX_SETTINGS_MIRROR_BYTES);
+	return bounded.providers;
+}
+
+function MCPToolCatalogBuildPersistentCache(providers) {
+	const lookupCaches = MCPToolCatalogBoundLookupCaches(
+		(mcp_tool_catalog_data && mcp_tool_catalog_data.missing_lookups) || {},
+		(mcp_tool_catalog_data && mcp_tool_catalog_data.failed_lookups) || {}
+	);
+	const records = MCPToolCatalogProviderRecords(providers, "provider_id");
+	const bounded = MCPToolCatalogBoundProviderRecords(records, (providerMap, omitted, counts) => ({
+		schema_version: MCP_CATALOG_SCHEMA_FORMAT,
+		catalog_revision: Number((mcp_tool_catalog_data && mcp_tool_catalog_data.catalog_revision) || 0) + 1,
+		updated_at: Date.now(),
+		providers: providerMap,
+		missing_lookups: lookupCaches.missing_lookups,
+		failed_lookups: lookupCaches.failed_lookups,
+		cache_limits: { ...counts, omitted_provider_ids: omitted, max_bytes: MCP_CATALOG_MAX_PERSISTED_BYTES, serialized_bytes: 8888888 }
+	}));
+	let exactBytes = bounded.serialized_bytes;
+	for (let pass = 0; pass < 3; pass++) {
+		bounded.payload.cache_limits.serialized_bytes = exactBytes;
+		bounded.serialized = JSON.stringify(bounded.payload);
+		const measuredBytes = MCPToolCatalogUtf8Bytes(bounded.serialized);
+		if (measuredBytes === exactBytes) break;
+		exactBytes = measuredBytes;
+	}
+	bounded.serialized_bytes = exactBytes;
+	if (MCPToolCatalogUtf8Bytes(bounded.serialized) > MCP_CATALOG_MAX_PERSISTED_BYTES) throw new Error("Bounded MCP catalog unexpectedly exceeded its persistent storage ceiling.");
+	return bounded;
+}
+
 function MCPToolCatalogSaveCatalog(providers, options) {
 	options = options || {};
 	if (!MCPToolCatalogEnabled() && options.force !== true) return Promise.resolve({ disabled: true, providers: {} });
 	const source = providers || MCPToolCatalogCurrentProviders();
-	const safeProviders = {};
-	for (const [url, entry] of Object.entries(source)) {
-		const identity = MCPToolCatalogProviderIdentity(url);
-		const providerId = MCPToolCatalogProviderId(url);
-		safeProviders[providerId] = {
-			provider_id: providerId,
-			server_identity: identity,
-			discovery_status: String(entry.discovery_status || (Array.isArray(entry.tools) ? "complete" : "unscanned")),
-			last_discovered_at: Number(entry.last_discovered_at || 0),
-			last_error: String(entry.last_error || ""),
-			tools: Array.isArray(entry.tools) ? entry.tools.map(MCPToolCatalogSanitizeToolForCatalog).filter(Boolean) : []
-		};
-	}
-	const payload = {
-		schema_version: MCP_CATALOG_SCHEMA_FORMAT,
-		catalog_revision: Number((mcp_tool_catalog_data && mcp_tool_catalog_data.catalog_revision) || 0) + 1,
-		updated_at: Date.now(),
-		providers: safeProviders,
-		missing_lookups: (mcp_tool_catalog_data && mcp_tool_catalog_data.missing_lookups) || {},
-		failed_lookups: (mcp_tool_catalog_data && mcp_tool_catalog_data.failed_lookups) || {}
-	};
-	const serialized = JSON.stringify(payload);
+	const bounded = MCPToolCatalogBuildPersistentCache(source);
+	const payload = bounded.payload;
+	const serialized = bounded.serialized;
 	// Keep the queue usable after an individual failed write. The caller of the
 	// failed operation still receives its rejection, but later explicit refreshes
 	// or provider updates must be allowed to retry persistence.
@@ -12443,7 +12592,13 @@ function MCPToolCatalogSaveCatalog(providers, options) {
 		if (readback !== serialized) throw new Error("MCP tool catalog failed IndexedDB read-back verification.");
 		mcp_tool_catalog_data = payload;
 		mcp_tool_catalog_loaded = true;
+		if (typeof localsettings !== "undefined" && localsettings) {
+			localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(source);
+		}
 		mcp_tool_catalog_last_error = "";
+		if (bounded.omitted_provider_ids.length) {
+			mcp_tool_catalog_last_error = bounded.omitted_provider_ids.length + " provider catalog(s) were left out of the persistent cache limit and will be rediscovered when needed.";
+		}
 		return payload;
 	});
 	mcp_tool_catalog_write = operation.catch(error => {
@@ -12572,6 +12727,7 @@ async function MCPToolCatalogHydrateFromIndexedDB() {
 			const configured = (typeof parseMcpUrls === "function") ? parseMcpUrls() : {};
 			const hasConfiguredProviders = Object.keys(configured || {}).length > 0;
 			const previous = MCPToolCatalogCurrentProviders();
+			const omittedProviderIds = new Set(catalog.cache_limits && Array.isArray(catalog.cache_limits.omitted_provider_ids) ? catalog.cache_limits.omitted_provider_ids : []);
 			const merged = {};
 			for (const [url, config] of Object.entries(configured || {})) {
 				const providerId = MCPToolCatalogProviderId(url);
@@ -12585,6 +12741,8 @@ async function MCPToolCatalogHydrateFromIndexedDB() {
 						last_discovered_at: Number(cached.last_discovered_at || 0),
 						last_error: String(cached.last_error || "")
 					};
+				} else if (omittedProviderIds.has(providerId)) {
+					merged[url] = { apikey: config.apikey || null, tools: [], discovery_status: "unscanned_cache_limit", last_discovered_at: 0, last_error: "Provider catalog was omitted from the bounded persistent cache; targeted discovery is required." };
 				} else if (old) {
 					merged[url] = MCPToolCatalogClone(old);
 					merged[url].apikey = config.apikey || null;
@@ -12600,7 +12758,7 @@ async function MCPToolCatalogHydrateFromIndexedDB() {
 			const disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools.slice() : [];
 			const newDisabled = MCPToolCatalogRebuildToolAliases(merged, previous, disabled);
 			pending_cached_mcp_tools = merged;
-			localsettings.cached_mcp_tools = MCPToolCatalogClone(merged);
+			localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(merged);
 			localsettings.disabled_mcp_tools = newDisabled;
 			pending_disabled_mcp_tools = newDisabled.slice();
 			if (typeof Render_MCP_Tools === "function") Render_MCP_Tools(pending_cached_mcp_tools, pending_disabled_mcp_tools);
@@ -12630,6 +12788,59 @@ async function MCPToolCatalogHydrateFromIndexedDB() {
 }
 
 const MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX = "mcp_tool_catalog_rollover_snapshot_";
+
+async function MCPToolCatalogDeleteStoredKey(key) {
+	try { localStorage.removeItem(STORAGE_PREFIX + key); } catch (error) { /* storage may be unavailable */ }
+	if (!window.indexedDB) return;
+	const db = await open_browser_backup_db();
+	try {
+		await new Promise((resolve, reject) => {
+			const transaction = db.transaction(STORAGE_PREFIX, "readwrite");
+			transaction.objectStore(STORAGE_PREFIX).delete(key);
+			transaction.oncomplete = resolve;
+			transaction.onerror = transaction.onabort = () => reject(transaction.error || new Error("Could not prune an old MCP rollover snapshot."));
+		});
+	} finally { db.close(); }
+}
+
+async function MCPToolCatalogRetainRolloverSnapshots() {
+	const candidates = new Map();
+	const addCandidate = (key, raw) => {
+		if (!key || !key.startsWith(MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX) || key.endsWith("__index")) return;
+		try {
+			const snapshot = typeof raw === "string" ? JSON.parse(raw) : null;
+			if (!snapshot || snapshot.schema_version !== 1) return;
+			const created = Date.parse(snapshot.created_at || "") || 0;
+			candidates.set(key, { key, created });
+		} catch (error) { /* ignore corrupt or legacy marker values */ }
+	};
+	try {
+		for (let index = 0; index < localStorage.length; index++) {
+			const storageKey = localStorage.key(index);
+			if (storageKey && storageKey.startsWith(STORAGE_PREFIX + MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX)) {
+				const key = storageKey.slice(STORAGE_PREFIX.length);
+				addCandidate(key, localStorage.getItem(storageKey));
+			}
+		}
+	} catch (error) { /* IndexedDB enumeration below may still succeed. */ }
+	if (window.indexedDB) {
+		const db = await open_browser_backup_db();
+		try {
+			const rows = await new Promise((resolve, reject) => {
+				const transaction = db.transaction(STORAGE_PREFIX, "readonly");
+				const request = transaction.objectStore(STORAGE_PREFIX).getAll();
+				request.onsuccess = () => resolve(request.result || []);
+				request.onerror = () => reject(request.error || new Error("Could not enumerate MCP rollover snapshots."));
+			});
+			for (const row of rows) if (row && typeof row.key === "string") addCandidate(row.key, row.value);
+		} finally { db.close(); }
+	}
+	const ordered = [...candidates.values()].sort((a, b) => b.created - a.created || b.key.localeCompare(a.key));
+	for (const old of ordered.slice(MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS)) {
+		await MCPToolCatalogDeleteStoredKey(old.key);
+	}
+	return { retained: Math.min(ordered.length, MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS), deleted: Math.max(0, ordered.length - MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS) };
+}
 
 function MCPToolCatalogCountTools(providers) {
 	return Object.values(providers || {}).reduce((sum, entry) => sum + (entry && Array.isArray(entry.tools) ? entry.tools.length : 0), 0);
@@ -12711,38 +12922,69 @@ async function MCPToolCatalogCaptureRolloverSnapshot(sessionId) {
 		console.warn("[MCP Catalog] Could not read durable catalog during compaction snapshot:", error);
 	}
 
-	const snapshot = {
+	const records = MCPToolCatalogProviderRecords(providers, "url");
+	const snapshotBounded = MCPToolCatalogBoundProviderRecords(records, (providerMap, omitted, counts) => ({
 		schema_version: 1,
 		session_id: String(sessionId || ""),
 		created_at: new Date().toISOString(),
 		source,
-		tool_count: toolCount,
-		providers: {},
-		disabled_tool_names: disabled
-	};
-	for (const [url, entry] of Object.entries(providers)) {
-		snapshot.providers[url] = {
-			tools: Array.isArray(entry.tools) ? entry.tools.map(MCPToolCatalogSanitizeToolForCatalog).filter(Boolean) : [],
-			discovery_status: String(entry.discovery_status || "unscanned"),
-			last_discovered_at: Number(entry.last_discovered_at || 0),
-			last_error: String(entry.last_error || "")
-		};
+		tool_count: counts.saved_tool_count,
+		source_tool_count: counts.source_tool_count,
+		provider_count: counts.saved_provider_count,
+		providers: providerMap,
+		omitted_provider_ids: omitted,
+		disabled_tool_names: disabled,
+		cache_limits: { ...counts, omitted_provider_ids: omitted, max_bytes: MCP_CATALOG_MAX_PERSISTED_BYTES, serialized_bytes: 8888888 }
+	}));
+	const snapshot = snapshotBounded.payload;
+	let snapshotBytes = snapshotBounded.serialized_bytes;
+	let serialized = "";
+	for (let pass = 0; pass < 3; pass++) {
+		snapshot.cache_limits.serialized_bytes = snapshotBytes;
+		serialized = JSON.stringify(snapshot);
+		const measuredBytes = MCPToolCatalogUtf8Bytes(serialized);
+		if (measuredBytes === snapshotBytes) break;
+		snapshotBytes = measuredBytes;
 	}
+	if (MCPToolCatalogUtf8Bytes(serialized) > MCP_CATALOG_MAX_PERSISTED_BYTES) throw new Error("Bounded MCP rollover snapshot unexpectedly exceeded its storage ceiling.");
 	const key = MCP_CATALOG_ROLLOVER_SNAPSHOT_PREFIX + String(sessionId || "current");
-	const serialized = JSON.stringify(snapshot);
 	await indexeddb_save(key, serialized, true);
 	const readback = await indexeddb_load(key, null);
 	if (readback !== serialized) throw new Error("MCP catalog rollover snapshot failed IndexedDB read-back verification.");
+	try {
+		const retention = await MCPToolCatalogRetainRolloverSnapshots();
+		if (retention.deleted) console.info("[MCP Catalog] Pruned old rollover snapshots:", retention);
+	} catch (error) { console.warn("[MCP Catalog] Could not prune old rollover snapshots; current snapshot remains verified:", error); }
 	if (toolCount > 0) {
 		// Refresh the canonical persistent catalog from the proven non-empty view.
 		pending_cached_mcp_tools = MCPToolCatalogClone(providers);
-		localsettings.cached_mcp_tools = MCPToolCatalogClone(providers);
+		localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(providers);
 		pending_disabled_mcp_tools = disabled.slice();
 		localsettings.disabled_mcp_tools = disabled.slice();
 		await MCPToolCatalogSaveCatalog(providers, { force: true });
 	}
-	console.info("[MCP Catalog] Compaction rollover snapshot verified:", { session_id: sessionId, tool_count: toolCount, providers: Object.keys(providers).length, source, snapshot_key: key });
-	return { saved: true, tool_count: toolCount, source, key };
+	console.info("[MCP Catalog] Compaction rollover snapshot verified:", { session_id: sessionId, tool_count: snapshot.tool_count, source_tool_count: toolCount, providers: snapshot.provider_count, omitted_providers: snapshot.omitted_provider_ids.length, source, snapshot_key: key });
+	return { saved: true, tool_count: snapshot.tool_count, source_tool_count: toolCount, omitted_provider_count: snapshot.omitted_provider_ids.length, source, key };
+}
+
+async function MCPToolCatalogRefreshMissingProviders(providers) {
+	const configured = (typeof parseMcpUrls === "function") ? (parseMcpUrls() || {}) : {};
+	const restored = MCPToolCatalogClone(providers || {});
+	const failures = [];
+	let refreshed = 0;
+	for (const [url, config] of Object.entries(configured)) {
+		const current = restored[url];
+		const needsRefresh = !current || !Array.isArray(current.tools) || ["unscanned", "unscanned_cache_limit", "failed"].includes(String(current.discovery_status || ""));
+		if (!needsRefresh) continue;
+		const result = await MCPToolCatalogRefreshOneProvider(url, config || {});
+		if (result && result.ok === true && Array.isArray(result.tools)) {
+			restored[url] = { apikey: config && config.apikey || null, tools: result.tools, discovery_status: "complete", last_discovered_at: Date.now(), last_error: "" };
+			refreshed++;
+		} else {
+			failures.push({ provider_id: MCPToolCatalogProviderId(url), error: result && result.error || "Provider discovery failed" });
+		}
+	}
+	return { providers: restored, failures, refreshed };
 }
 
 async function MCPToolCatalogRestoreForContinuation(sessionId) {
@@ -12778,11 +13020,16 @@ async function MCPToolCatalogRestoreForContinuation(sessionId) {
 			}
 		}
 		const disabled = Array.isArray(snapshot.disabled_tool_names) ? snapshot.disabled_tool_names : [];
+		const refresh = await MCPToolCatalogRefreshMissingProviders(rebuilt);
+		if (refresh.failures.length) {
+			return { ok: false, tool_count: MCPToolCatalogCountTools(rebuilt), error: "The rollover snapshot omitted one or more configured provider catalogs and targeted rediscovery failed. Continuation was not submitted without a complete provider catalog.", provider_refresh_failures: refresh.failures };
+		}
+		for (const [url, entry] of Object.entries(refresh.providers)) rebuilt[url] = entry;
 		const aliases = MCPToolCatalogRebuildToolAliases(rebuilt, MCPToolCatalogCurrentProviders(), disabled);
 		const count = MCPToolCatalogCountTools(rebuilt);
 		if (count > 0) {
 			pending_cached_mcp_tools = MCPToolCatalogClone(rebuilt);
-			localsettings.cached_mcp_tools = MCPToolCatalogClone(rebuilt);
+			localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(rebuilt);
 			pending_disabled_mcp_tools = aliases.slice();
 			localsettings.disabled_mcp_tools = aliases.slice();
 			mcp_tool_catalog_hydrated = true;
@@ -12810,10 +13057,24 @@ async function MCPToolCatalogRestoreForContinuation(sessionId) {
 	} catch (error) {
 		console.warn("[MCP Catalog] Forced persistent rehydration failed:", error);
 	}
+	let restoredProviders = MCPToolCatalogClone(MCPToolCatalogCurrentProviders() || {});
+	const refresh = await MCPToolCatalogRefreshMissingProviders(restoredProviders);
+	if (refresh.failures.length) {
+		return { ok: false, tool_count: MCPToolCatalogCountTools(restoredProviders), error: "One or more configured MCP provider catalogs were omitted from persistent storage and could not be rediscovered. Continuation was not submitted.", provider_refresh_failures: refresh.failures };
+	}
+	if (refresh.refreshed) {
+		const disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools.slice() : [];
+		const aliases = MCPToolCatalogRebuildToolAliases(refresh.providers, restoredProviders, disabled);
+		pending_cached_mcp_tools = refresh.providers;
+		localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(refresh.providers);
+		pending_disabled_mcp_tools = aliases.slice();
+		localsettings.disabled_mcp_tools = aliases.slice();
+		await MCPToolCatalogSaveCatalog(refresh.providers, { force: true });
+	}
 	let toolCount = MCPToolCatalogCountTools(MCPToolCatalogCurrentProviders());
 	if (toolCount > 0) {
-		console.info("[MCP Catalog] Restored tools from persistent catalog before continuation:", { tool_count: toolCount });
-		return { ok: true, tool_count: toolCount, providers: Object.keys(MCPToolCatalogCurrentProviders()).length, source: "persistent_indexeddb" };
+		console.info("[MCP Catalog] Restored tools from persistent cache and targeted provider rediscovery before continuation:", { tool_count: toolCount, refreshed_providers: refresh.refreshed });
+		return { ok: true, tool_count: toolCount, providers: Object.keys(MCPToolCatalogCurrentProviders()).length, source: refresh.refreshed ? "persistent_indexeddb_plus_provider_refresh" : "persistent_indexeddb" };
 	}
 
 	// If both runtime and durable caches are empty, do a single read-only tools/list
@@ -13341,6 +13602,7 @@ function MCPToolCatalogRefreshOneProvider(url, config) {
 async function MCPToolCatalogListProviderTools(mcp_client) {
 	if (!mcp_client || typeof mcp_client.request !== "function") throw new Error("MCP initialization returned no usable request client");
 	const collected = new Map();
+	let collectedBytes = 0;
 	let cursor = null;
 	let pageCount = 0;
 	const maxPages = MCPToolCatalogSettingNumber("mcp_tool_catalog_max_discovery_pages", 100, 1, 500);
@@ -13354,7 +13616,7 @@ async function MCPToolCatalogListProviderTools(mcp_client) {
 		for (const tool of response.result.tools) {
 			const name = String(tool && tool.name || "");
 			if (!name) continue;
-			collected.set(name, {
+			const candidate = MCPToolCatalogSanitizeToolForCatalog({
 				type: "function",
 				function: {
 					name,
@@ -13370,6 +13632,17 @@ async function MCPToolCatalogListProviderTools(mcp_client) {
 					meta: tool._meta || {}
 				}
 			});
+			if (!candidate) continue;
+			const previous = collected.get(name);
+			const candidateBytes = MCPToolCatalogUtf8Bytes(JSON.stringify(candidate));
+			const previousBytes = previous ? MCPToolCatalogUtf8Bytes(JSON.stringify(previous)) : 0;
+			const uniqueCount = collected.size + (previous ? 0 : 1);
+			const adjustedBytes = collectedBytes - previousBytes + candidateBytes;
+			if (uniqueCount > MCP_CATALOG_MAX_TOOLS_PER_PROVIDER || adjustedBytes > MCP_CATALOG_MAX_PROVIDER_BYTES) {
+				throw new Error("MCP provider catalog exceeds the per-provider discovery ceiling (" + MCP_CATALOG_MAX_TOOLS_PER_PROVIDER + " tools or " + MCP_CATALOG_MAX_PROVIDER_BYTES + " bytes). No partial catalog was accepted.");
+			}
+			collected.set(name, candidate);
+			collectedBytes = adjustedBytes;
 		}
 		cursor = response.result.nextCursor || null;
 		if (!cursor) break;
@@ -13728,7 +14001,7 @@ async function MCPToolCatalogResolveNeededTool(args) {
 	const disabled = Array.isArray(localsettings.disabled_mcp_tools) ? localsettings.disabled_mcp_tools.slice() : [];
 	const newDisabled = MCPToolCatalogRebuildToolAliases(next, previous, disabled);
 	pending_cached_mcp_tools = next;
-	localsettings.cached_mcp_tools = MCPToolCatalogClone(next);
+	localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(next);
 	pending_disabled_mcp_tools = newDisabled;
 	localsettings.disabled_mcp_tools = newDisabled.slice();
 	matches = MCPToolCatalogSearch(query, providerHint, exactName);
@@ -14337,6 +14610,13 @@ function MCPToolCatalogStatus() {
 		failure_cooldown_seconds: MCPToolCatalogSettingNumber("mcp_tool_catalog_failure_cooldown_seconds", 60, 0, 3600),
 		provider_count: output.length,
 		tool_count: output.reduce((sum, item) => sum + item.tool_count, 0),
+		persisted_cache_bytes: Number(mcp_tool_catalog_data && mcp_tool_catalog_data.cache_limits && mcp_tool_catalog_data.cache_limits.serialized_bytes || 0),
+		max_persisted_cache_bytes: MCP_CATALOG_MAX_PERSISTED_BYTES,
+		omitted_provider_count: (mcp_tool_catalog_data && mcp_tool_catalog_data.cache_limits && Array.isArray(mcp_tool_catalog_data.cache_limits.omitted_provider_ids) ? mcp_tool_catalog_data.cache_limits.omitted_provider_ids.length : 0),
+		max_persisted_providers: MCP_CATALOG_MAX_PERSISTED_PROVIDERS,
+		max_persisted_tools: MCP_CATALOG_MAX_PERSISTED_TOOLS,
+		max_provider_tools: MCP_CATALOG_MAX_TOOLS_PER_PROVIDER,
+		max_rollover_snapshots: MCP_CATALOG_MAX_ROLLOVER_SNAPSHOTS,
 		providers: output,
 		cache_error: mcp_tool_catalog_last_error
 	};
@@ -14890,7 +15170,7 @@ function MCPToolCatalogStatus() {
 			const existingIndex = providers[providerUrl].tools.findIndex(tool => tool && tool.function && tool.function.name === alias);
 			if (existingIndex >= 0) providers[providerUrl].tools[existingIndex] = schemaTool;
 			else providers[providerUrl].tools.push(schemaTool);
-			localsettings.cached_mcp_tools = MCPToolCatalogClone(providers);
+			localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(providers);
 			pending_cached_mcp_tools = MCPToolCatalogClone(providers);
 			if (disabled.has(alias)) { notStaged.push(alias); continue; }
 			mcp_tool_catalog_forced_exposure.add(alias);
@@ -15112,7 +15392,7 @@ function MCPToolCatalogStatus() {
 						const next = MCPToolCatalogClone(previous);
 						next[route.url] = { apikey: route.apikey, tools: refreshed.tools, discovery_status: "complete", last_discovered_at: Date.now(), last_error: "" };
 						const newDisabled = MCPToolCatalogRebuildToolAliases(next, previous, localsettings.disabled_mcp_tools || []);
-						localsettings.cached_mcp_tools = next; pending_cached_mcp_tools = next;
+						localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(next); pending_cached_mcp_tools = next;
 						localsettings.disabled_mcp_tools = newDisabled; pending_disabled_mcp_tools = newDisabled;
 						let cachePersisted = true;
 						try { await MCPToolCatalogSaveCatalog(next); }
@@ -15235,7 +15515,7 @@ function MCPToolCatalogStatus() {
 				const newDisabled = MCPToolCatalogRebuildToolAliases(next, previous, pending_disabled_mcp_tools || localsettings.disabled_mcp_tools || []);
 				pending_cached_mcp_tools = next;
 				pending_disabled_mcp_tools = newDisabled;
-				localsettings.cached_mcp_tools = MCPToolCatalogClone(next);
+				localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(next);
 				localsettings.disabled_mcp_tools = newDisabled.slice();
 				mcp_tool_catalog_hydrated = true;
 				mcp_tool_catalog_data = mcp_tool_catalog_data || { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, providers: {}, missing_lookups: {}, failed_lookups: {} };
@@ -15357,7 +15637,7 @@ function MCPToolCatalogStatus() {
 		const disabled = MCPToolCatalogRebuildToolAliases(next, previous, pending_disabled_mcp_tools || localsettings.disabled_mcp_tools || []);
 		pending_cached_mcp_tools = next;
 		pending_disabled_mcp_tools = disabled;
-		localsettings.cached_mcp_tools = MCPToolCatalogClone(next);
+		localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(next);
 		localsettings.disabled_mcp_tools = disabled.slice();
 		mcp_tool_catalog_data = mcp_tool_catalog_data || { schema_version: MCP_CATALOG_SCHEMA_FORMAT, catalog_revision: 0, providers: {}, missing_lookups: {}, failed_lookups: {} };
 		mcp_tool_catalog_data.missing_lookups = {};
@@ -24899,7 +25179,8 @@ function MCPToolCatalogStatus() {
 		localsettings.kcpp_device_loss_recovery_enabled = (document.getElementById("kcpp_device_loss_recovery_enabled").checked ? true : false);
 		void KcppDeviceRecoveryConfigure(localsettings.kcpp_device_loss_recovery_enabled, false);
 		localsettings.saved_mcp_urls = document.getElementById("mcpurls").value.trim();
-		localsettings.cached_mcp_tools = JSON.parse(JSON.stringify(pending_cached_mcp_tools));
+		const mcpProvidersForSettings = MCPToolCatalogClone(pending_cached_mcp_tools || {});
+		localsettings.cached_mcp_tools = MCPToolCatalogClone(mcpProvidersForSettings);
 		pending_disabled_mcp_tools = [];
 		let mcptoolidx = 0;
 		for(key in localsettings.cached_mcp_tools)
@@ -24916,8 +25197,9 @@ function MCPToolCatalogStatus() {
 			}
 		}
 		localsettings.disabled_mcp_tools = JSON.parse(JSON.stringify(pending_disabled_mcp_tools));
+		localsettings.cached_mcp_tools = MCPToolCatalogBoundProviderView(mcpProvidersForSettings);
 		void MCPToolCatalogHydrateFromIndexedDB()
-			.then(() => MCPToolCatalogSaveCatalog(localsettings.cached_mcp_tools))
+			.then(() => MCPToolCatalogSaveCatalog(mcpProvidersForSettings))
 			.then(() => MCPToolCatalogRenderSettingsStatus())
 			.catch(error => console.error("[MCP Catalog] Settings cache save failed:", error));
 
