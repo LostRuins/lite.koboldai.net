@@ -6689,6 +6689,34 @@ Current version indicated by LITEVER below.
 		}
 		});
 	}
+	function is_named_save_key(objkey)
+	{
+		return /^slot_\d+_(meta|data)$/.test(objkey);
+	}
+	// Both save menus request all slot labels synchronously. Collect missing
+	// markers until the next microtask so each refresh uses one recovery transaction.
+	let pending_save_recovery = [];
+	function flush_save_recovery()
+	{
+		const batch = pending_save_recovery;
+		pending_save_recovery = [];
+		return open_browser_backup_db().then(db => {
+			try {
+				const transaction = db.transaction(STORAGE_PREFIX, "readonly");
+				const store = transaction.objectStore(STORAGE_PREFIX);
+				transaction.onabort = () => batch.forEach(item => item.fallback());
+				batch.forEach(item => {
+					const request = store.get(item.key);
+					request.onsuccess = () => item.complete(request.result);
+				});
+			} finally {
+				db.close();
+			}
+		}).catch(error => {
+			console.warn("Could not read missing save slots", error);
+			batch.forEach(item => item.fallback());
+		});
+	}
 	function indexeddb_load(objkey, defaultvalue) //returns a promise that does not reject, and retrieves key value on resolve
 	{
 		return new Promise((resolve, reject) => {
@@ -6727,6 +6755,31 @@ Current version indicated by LITEVER below.
 			resolve(defaultvalue);
 			return;
 		}
+		// A missing marker may leave a named save in IndexedDB. An empty string
+		// is an explicit local fallback (including deletion) and takes precedence.
+		if(testval === null && is_named_save_key(objkey))
+		{
+			const complete = res => {
+				const value = res && res.value;
+				try {
+					// Another tab may have saved or deleted the slot during the read.
+					const current = localStorage.getItem(STORAGE_PREFIX + objkey);
+					if(current !== null && current !== "offload_to_indexeddb")
+					{
+						resolve(current || defaultvalue);
+						return;
+					}
+					if(current === null && value)
+						localStorage.setItem(STORAGE_PREFIX + objkey, "offload_to_indexeddb");
+				} catch(error) {
+					console.warn("Could not restore local save marker", objkey, error);
+				}
+				resolve(value || defaultvalue);
+			};
+			pending_save_recovery.push({key:objkey, complete, fallback:fallbackResolveLoad});
+			if(pending_save_recovery.length === 1) Promise.resolve().then(flush_save_recovery);
+			return;
+		}
 		if(testval!="offload_to_indexeddb")
 		{
 			console.log(`Value not offloaded to indexeddb! Fallback to localstorage.`);
@@ -6741,6 +6794,7 @@ Current version indicated by LITEVER below.
 			const transaction = db.transaction(STORAGE_PREFIX, "readonly");
 			const store = transaction.objectStore(STORAGE_PREFIX);
 			const getRequest = store.get(objkey);
+			db.close(); // Existing transactions finish before the connection closes.
 			getRequest.onsuccess = () => {
 				let res = getRequest.result;
 				if(res){
@@ -6822,7 +6876,7 @@ Current version indicated by LITEVER below.
 		const backup = { format: "koboldai-lite-browser-backup", version: 1, created: new Date().toISOString(), data: {} };
 		const offloadedKeys = new Set();
 		try {
-			// Match indexeddb_load: only read IndexedDB values for localStorage offload markers.
+			// Local values, including explicit deletions, take precedence over IndexedDB.
 			for(let i = 0; i < localStorage.length; i++)
 			{
 				const key = localStorage.key(i);
@@ -6851,7 +6905,12 @@ Current version indicated by LITEVER below.
 				request.onsuccess = () => {
 					const entries = request.result || [];
 					for(let i = 0; i < entries.length; i++)
-						if(entries[i] && offloadedKeys.has(entries[i].key) && typeof entries[i].value === "string") backup.data[entries[i].key] = entries[i].value;
+					{
+						const entry = entries[i];
+						if(!entry || typeof entry.value !== "string") continue;
+						const orphan = is_named_save_key(entry.key) && entry.value && !Object.prototype.hasOwnProperty.call(backup.data, entry.key);
+						if(offloadedKeys.has(entry.key) || orphan) backup.data[entry.key] = entry.value;
+					}
 					db.close();
 					save_backup_file();
 				};
