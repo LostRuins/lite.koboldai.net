@@ -7812,9 +7812,35 @@ function context_management_record_task_event(kind, content, metadata) {
 		// This is semantic association from the task plan, not URL/file/type heuristics.
 		const activePlanSteps = task.plan && Array.isArray(task.plan.steps)
 			? task.plan.steps.filter(step => step && step.status === "in_progress") : [];
-		if (activePlanSteps.length === 1) {
-			event.step_id = String(activePlanSteps[0].step_id);
-			event.step_focus_artifact_id = String(activePlanSteps[0].focus_artifact_id || "");
+		const eventToolName = String(metadata && metadata.tool_name || content && content.name || "");
+		const isControlPlaneEvent = typeof MCPToolIsPlanningControlPlaneCall === "function" && MCPToolIsPlanningControlPlaneCall(eventToolName);
+		if (activePlanSteps.length === 1 && !isControlPlaneEvent) {
+			const activeStep = activePlanSteps[0];
+			event.step_id = String(activeStep.step_id);
+			event.step_focus_artifact_id = String(activeStep.focus_artifact_id || "");
+			if (!activeStep.execution_evidence || typeof activeStep.execution_evidence !== "object") activeStep.execution_evidence = {};
+			if (String(kind) === "tool_call") {
+				activeStep.execution_evidence = {
+					state: "tool_call_observed",
+					tool_name: eventToolName,
+					tool_call_id: String(metadata && metadata.tool_call_id || content && content.tool_call_id || ""),
+					call_observed_at: event.created_at,
+					result_observed: false
+				};
+			} else if (String(kind) === "tool_result") {
+				const resultCallId = String(metadata && metadata.tool_call_id || content && content.tool_call_id || "");
+				const existingCallId = String(activeStep.execution_evidence.tool_call_id || "");
+				if (!existingCallId || !resultCallId || existingCallId === resultCallId) {
+					activeStep.execution_evidence = Object.assign({}, activeStep.execution_evidence, {
+						state: "tool_result_observed",
+						tool_name: eventToolName || String(activeStep.execution_evidence.tool_name || ""),
+						tool_call_id: resultCallId || existingCallId,
+						result_status: String(metadata && (metadata.result_status || metadata.execution_status) || "result_observed"),
+						result_observed: true,
+						result_observed_at: event.created_at
+					});
+				}
+			}
 		}
 		task.events.push(event);
 		if (String(kind) === "assistant_response" && event.metadata.turn_complete === true) {
@@ -7972,13 +7998,22 @@ function context_focus_build_task_plan_resume_instruction(task) {
 		const dependencyRationale = step.dependency_rationale ? "; dependency_rationale=" + String(step.dependency_rationale) : "";
 		const handoff = step.focus_ref ? "; focused_ref=" + step.focus_ref : (step.result_reference ? "; result_ref=" + step.result_reference : "");
 		const summary = step.result_summary ? "; handoff_summary=" + String(step.result_summary) : "";
-		return "- " + String(step.step_id) + " [" + String(step.status || "pending") + "] " + String(step.description || "") + deps + dependencyMode + dependencyRationale + statusReason + handoff + summary;
+		const ledgerStatus = String(step.status || "pending");
+		const executionEvidence = context_focus_step_execution_evidence(step);
+		const modelStatus = ledgerStatus === "in_progress" ? (executionEvidence.state === "tool_result_observed" ? "result_observed" : (executionEvidence.state === "tool_call_observed_result_not_recorded" ? "tool_call_observed" : "ready_to_execute")) : ledgerStatus;
+		const execution = ledgerStatus === "in_progress" ? "; ledger_status=in_progress; execution_state=" + executionEvidence.state : "";
+		return "- " + String(step.step_id) + " [" + modelStatus + "] " + String(step.description || "") + deps + dependencyMode + dependencyRationale + statusReason + handoff + summary + execution;
 	}).join("\n");
 	const graph = context_focus_analyze_plan_graph(plan.steps);
 	const activeIds = active.map(step => step.step_id);
+	const activeEvidence = active.length ? context_focus_step_execution_evidence(active[0]) : null;
 	const activeExecutionGuidance = active.length
-		? "\nACTIVE STEP EXECUTION IS REQUIRED: " + activeIds.join(", ") + " is already registered as in_progress. That ledger status is bookkeeping only; the local task-plan tool does not invoke a provider tool, create a background job, or wait for external work. Inspect the active step's transcript for an actual structured provider/tool call and its matching result. If the step requires external or tool-mediated work and no such call has been issued, immediately invoke the real provider/MCP operation that fulfils it, using its currently registered tool definition and arguments. If the step is model-only analysis or reasoning, perform that work now in this generation rather than waiting for a background operation. Do not call step_update to start another step, and do not wait merely because this step is marked in_progress. If an actual call was issued but its result is absent, reconcile the invocation outcome before repeating any potentially non-idempotent action. Once the actual tool result is available, call step_update for this same step with completed and its verified result summary/reference; record failed or blocked only when execution genuinely fails or cannot proceed."
-		: "\nNO STEP IS CURRENTLY ACTIVE: Select any dependency-ready pending step and call step_update with status=in_progress. Then immediately perform the described work: for external or tool-mediated work, invoke the actual provider/MCP operation in a separate structured tool call; for model-only analysis or reasoning, perform it now in this generation. The status update itself performs no work and does not start a background job. Do not wait after registering the step. After the actual tool result is returned, update this same step as completed, failed or blocked as appropriate.";
+		? (activeEvidence.state === "tool_result_observed"
+			? "\nACTIVE STEP RESULT ALREADY OBSERVED: " + activeIds.join(", ") + " has a recorded provider/tool result (" + activeEvidence.tool_name + "; " + activeEvidence.result_status + "). Inspect that actual result in the transcript and immediately record the factual outcome with step_update on this same step. Do not repeat the operation and do not wait for a background job."
+			: (activeEvidence.state === "tool_call_observed_result_not_recorded"
+				? "\nACTIVE STEP TOOL CALL OBSERVED: " + activeIds.join(", ") + " has a structured tool-call record for " + activeEvidence.tool_name + " (call ID " + activeEvidence.tool_call_id + "), but no matching result has been recorded in the continuity state. This is not proof of a background job. Reconcile the exact invocation/result in the current tool transcript. Do not issue a duplicate non-idempotent call merely because the result is not in the ledger; if no actual tool result exists and the prior call definitively failed before execution, record that factual failure or retry only when safe. Never narrate or wait as though a background job is running."
+				: "\nACTIVE STEP READY FOR EXECUTION: " + activeIds.join(", ") + " is reserved in the scheduler (ledger_status=in_progress), but no provider/tool call has been observed for it. This means the work has NOT been launched. Immediately perform the described work now: invoke the real provider/MCP tool using its current registered schema, or perform the model-only analysis in this generation. Do not call step_update to start it, do not invent a background job, and do not wait. After the actual result, call step_update for this same step with completed and its verified result summary/reference; record failed or blocked only when execution genuinely fails or cannot proceed."))
+		: "\nNO STEP IS CURRENTLY ACTIVE: Lite must return a dependency-ready step. If it returns next_required_action=start_ready_step, activate that exact step with step_update(status=in_progress) and then immediately perform the described work: invoke the actual provider/MCP operation or perform model-only analysis. The status update itself performs no work and does not start a background job. Do not wait after registering the step.";
 	return "\n\nAPPLICATION-OWNED TASK PLAN RECOVERY: Reuse the previously persisted model-authored plan; do not recreate completed work or silently change its dependency graph. Dependency semantics: dependency_mode=success (default) requires every predecessor to be completed; dependency_mode=terminal allows a dependent step to start after every predecessor has a recorded terminal outcome (completed, failed, or blocked). Use terminal for synthesis or aggregation that can produce a valid partial result from successful inputs while documenting unavailable inputs; never treat failed/blocked predecessors as successful evidence. Execution mode: " + String(plan.execution_mode || "unknown") + ". Completed steps: " + completed.length + "; currently in progress: " + (activeIds.join(", ") || "none") + "; ready pending steps: " + ready.map(step => step.step_id).join(", ") + ". Dependency graph waves (siblings are independent and may be selected in any order): " + graph.execution_waves.map(wave => "[" + wave.join(", ") + "]").join(" -> ") + ".\nPersisted steps:\n" + stateLines + activeExecutionGuidance + "\nAfter the active step is completed or explicitly blocked/failed, choose any dependency-ready pending sibling; do not impose an order between independent siblings. Lite's one-active-step rule is only transcript-range scheduling, not a semantic dependency. Do not repeat completed steps; restore their detailed artifacts through Context Focus only when their saved summary/reference is insufficient.";
 }
 
@@ -8093,6 +8128,62 @@ function context_focus_step_dependencies_ready(step, allSteps) {
 	});
 }
 
+// Atomically activate one dependency-ready step. This avoids a second planner
+// call between durable plan creation and the execution of actual work.
+function context_focus_activate_next_ready_step(plan, sessionId, now = new Date().toISOString()) {
+	if (!plan || !Array.isArray(plan.steps)) return { ok: false, status: "task_plan_missing", step: null, started: false };
+	const active = plan.steps.filter(step => step && step.status === "in_progress");
+	if (active.length > 1) return { ok: false, status: "multiple_active_steps", active_step_ids: active.map(step => String(step.step_id || "")), step: null, started: false };
+	if (active.length === 1) return { ok: true, status: "active_step_exists", step: active[0], started: false };
+	const next = plan.steps.find(step => step && String(step.status || "pending") === "pending" && context_focus_step_dependencies_ready(step, plan.steps));
+	if (!next) return { ok: true, status: "no_ready_step", step: null, started: false };
+	next.status = "in_progress";
+	next.started_at = now;
+	next.transcript_session_id = String(sessionId || context_management_get_session_id());
+	// The planner tool call/result belongs to bookkeeping, not this work unit.
+	next.transcript_start_index = Array.isArray(gametext_arr) ? gametext_arr.length + 1 : null;
+	next.updated_at = now;
+	return { ok: true, status: "step_activated", step: next, started: true };
+}
+
+function context_focus_step_execution_evidence(step) {
+	const evidence = step && step.execution_evidence && typeof step.execution_evidence === "object" ? step.execution_evidence : {};
+	const callId = String(evidence.tool_call_id || "");
+	const toolName = String(evidence.tool_name || "");
+	const resultObserved = !!evidence.result_observed;
+	const resultStatus = String(evidence.result_status || "");
+	if (resultObserved) return { state: "tool_result_observed", tool_name: toolName, tool_call_id: callId, result_status: resultStatus, result_observed: true };
+	if (callId || toolName) return { state: "tool_call_observed_result_not_recorded", tool_name: toolName, tool_call_id: callId, result_observed: false };
+	return { state: step && step.status === "in_progress" ? "not_dispatched" : "not_active", tool_name: "", tool_call_id: "", result_observed: false };
+}
+
+function context_focus_step_payload(step) {
+	if (!step) return null;
+	const ledgerStatus = String(step.status || "pending");
+	const evidence = context_focus_step_execution_evidence(step);
+	const active = ledgerStatus === "in_progress";
+	const modelStatus = active
+		? (evidence.state === "tool_result_observed" ? "result_observed" : (evidence.state === "tool_call_observed_result_not_recorded" ? "tool_call_observed" : "ready_to_execute"))
+		: ledgerStatus;
+	const nextAction = active
+		? (evidence.state === "tool_result_observed" ? "record_actual_outcome" : (evidence.state === "tool_call_observed_result_not_recorded" ? "reconcile_tool_result" : "execute_work_now"))
+		: "none";
+	return {
+		step_id: String(step.step_id || ""),
+		description: String(step.description || ""),
+		depends_on: Array.isArray(step.depends_on) ? step.depends_on.slice() : [],
+		dependency_mode: String(step.dependency_mode || "success"),
+		status: modelStatus,
+		ledger_status: ledgerStatus,
+		execution_state: evidence.state,
+		execution_evidence: evidence,
+		next_required_action: nextAction,
+		tool_call_dispatched: evidence.state !== "not_dispatched" && evidence.state !== "not_active",
+		tool_result_observed: evidence.result_observed,
+		wait_for_background_job: false
+	};
+}
+
 function context_focus_analyze_plan_graph(steps) {
 	const orderedSteps = Array.isArray(steps) ? steps : [];
 	const completed = new Set();
@@ -8141,7 +8232,55 @@ function context_focus_plan_validation_failure(code, path, expected, actual, mes
 	return { ok: false, status, error: message, error_code: code, error_detail: detail, issues: [detail] };
 }
 
-function context_focus_validate_model_plan(args, existingPlan = null) {
+function context_focus_is_planning_meta_step(step, userRequest = "") {
+	if (!step || typeof step !== "object") return false;
+	const request = String(userRequest || "");
+	const explicitObjectiveDeliverable = /\b(?:define|formulate|clarify|write|develop|set)\s+(?:a|the)?\s*(?:research\s+)?objective\b/i.test(request);
+	const explicitPlanDeliverable = /\b(?:create|write|generate|develop|design)\s+(?:a|the)?\s*(?:(?:initial|research|project|task)\s+)?plan\b/i.test(request);
+	const explicitToolDiscovery = /\b(?:discover|list|inventory|show|find|resolve)\s+(?:the\s+)?(?:available\s+)?(?:mcp\s+)?tools?\b/i.test(request);
+	const explicitProjectSetup = /\b(?:create|initialize|set up|configure)\s+(?:a|the)?\s*(?:contextvault\s+|research\s+)?project\b/i.test(request);
+	const id = String(step.step_id || "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+	const description = String(step.description || "").trim();
+	const objectiveStep = /^(?:p\d+_)?(?:define|formulate|clarify|set|restate)_?(?:the_?)?(?:research_?)?objective$/.test(id) || /^(?:define|formulate|clarify|set|restate)\s+(?:the\s+)?(?:research\s+)?objective\b/i.test(description);
+	const planSetupStep = /^(?:(?:p|s)\d+_)?(?:initial_?)?(?:plan_?(?:creation|definition|setup|generation)|planning_?(?:setup|phase))$/.test(id) || /^(?:create|write|generate|record|submit)\s+(?:the\s+)?(?:initial\s+)?(?:task\s+)?plan\b/i.test(description);
+	const toolDiscoveryStep = /^(?:(?:p|s)\d+_)?tool_?(?:discovery|resolution)$/.test(id) || /^(?:discover|resolve)\s+(?:the\s+)?(?:mcp\s+)?tools?\b/i.test(description);
+	const projectSetupStep = /^(?:(?:p|s)\d+_)?project_?setup$/.test(id) || /^(?:create|initialize|set up|configure)\s+(?:the\s+)?(?:contextvault\s+|research\s+)?project\b/i.test(description);
+	return (objectiveStep && !explicitObjectiveDeliverable) || (planSetupStep && !explicitPlanDeliverable) || (toolDiscoveryStep && !explicitToolDiscovery) || (projectSetupStep && !explicitProjectSetup);
+}
+
+function context_focus_recover_planning_meta_steps(plan, userRequest = "") {
+	const result = { retired_step_ids: [], removed_dependency_edges: 0 };
+	if (!plan || !Array.isArray(plan.steps)) return result;
+	const metaIds = new Set(plan.steps.filter(step => context_focus_is_planning_meta_step(step, userRequest)).map(step => String(step.step_id)));
+	if (!metaIds.size) return result;
+	const now = new Date().toISOString();
+	for (const step of plan.steps) {
+		if (!step || !metaIds.has(String(step.step_id))) continue;
+		const status = String(step.status || "pending");
+		if (["pending", "in_progress"].includes(status)) {
+			step.status = "blocked";
+			step.status_reason = "Retired as planning/setup metadata: the objective and plan are already represented by the task record. No provider operation or substantive work was executed for this step.";
+			step.updated_at = now;
+			if (status === "in_progress" && step.transcript_start_index != null) step.transcript_end_index = Math.max(Number(step.transcript_start_index) - 1, -1);
+			result.retired_step_ids.push(String(step.step_id));
+		}
+	}
+	for (const step of plan.steps) {
+		if (!step || metaIds.has(String(step.step_id)) || !["pending", "failed", "blocked"].includes(String(step.status || "pending"))) continue;
+		const previous = Array.isArray(step.depends_on) ? step.depends_on : [];
+		const next = previous.filter(id => !metaIds.has(String(id)));
+		result.removed_dependency_edges += previous.length - next.length;
+		if (next.length !== previous.length) {
+			step.depends_on = next;
+			if (!next.length) step.dependency_rationale = "";
+			step.updated_at = now;
+		}
+	}
+	if (result.retired_step_ids.length || result.removed_dependency_edges) plan.updated_at = now;
+	return result;
+}
+
+function context_focus_validate_model_plan(args, existingPlan = null, userRequest = "") {
 	const input = args && typeof args === "object" && !Array.isArray(args) ? args : {};
 	if (!args || typeof args !== "object" || Array.isArray(args)) {
 		return context_focus_plan_validation_failure("invalid_arguments_type", "arguments", "object", context_focus_plan_value_type(args), "Task-plan arguments must be an object.");
@@ -8168,6 +8307,13 @@ function context_focus_validate_model_plan(args, existingPlan = null) {
 	}
 	const ids = new Set();
 	const steps = [];
+	const normalization = {
+		defaulted_dependency_lists: 0,
+		defaulted_focus_dispositions: 0,
+		ignored_nested_step_groups: 0,
+		ignored_nested_step_items: 0,
+		ignored_step_operation_fields: 0
+	};
 	const priorSteps = new Map((existingPlan && Array.isArray(existingPlan.steps) ? existingPlan.steps : []).map(step => [String(step.step_id), step]));
 	for (let index = 0; index < inputSteps.length; index++) {
 		const raw = inputSteps[index];
@@ -8182,21 +8328,35 @@ function context_focus_validate_model_plan(args, existingPlan = null) {
 		if (typeof raw.description !== "string" || !raw.description.trim()) {
 			return context_focus_plan_validation_failure("invalid_step_description", basePath + ".description", "non-empty string", context_focus_plan_value_type(raw.description), "Every step requires a non-empty string description.");
 		}
+		if (context_focus_is_planning_meta_step(raw, userRequest)) {
+			return context_focus_plan_validation_failure("planning_meta_step_not_schedulable", basePath, "substantive work that advances the requested outcome", "planning/setup step", "The objective, plan, tool discovery, and routine project setup are control information, not scheduled work. Replace this step with the first substantive workstream.", "planning_meta_step_not_schedulable");
+		}
 		if (ids.has(stepId)) {
 			return context_focus_plan_validation_failure("duplicate_step_id", basePath + ".step_id", "unique step_id", stepId, "Duplicate step_id: " + stepId + ".");
 		}
 		ids.add(stepId);
 		const prior = priorSteps.get(stepId);
-		const disposition = raw.focus_disposition === undefined ? "retain" : raw.focus_disposition;
+		if (Array.isArray(raw.steps)) {
+			normalization.ignored_nested_step_groups++;
+			normalization.ignored_nested_step_items += raw.steps.length;
+		}
+		if (raw.operation !== undefined) normalization.ignored_step_operation_fields++;
+		const disposition = raw.focus_disposition == null ? String(prior && prior.focus_disposition || "retain") : raw.focus_disposition;
+		if (raw.focus_disposition == null && !prior) normalization.defaulted_focus_dispositions++;
 		if (typeof disposition !== "string" || !["retain", "summary", "reference"].includes(disposition)) {
 			return context_focus_plan_validation_failure("invalid_focus_disposition", basePath + ".focus_disposition", "retain | summary | reference", context_focus_plan_value_type(disposition), "Invalid focus_disposition for step " + stepId + ".");
 		}
-		if (!Array.isArray(raw.depends_on)) {
-			return context_focus_plan_validation_failure("invalid_dependency_list_type", basePath + ".depends_on", "array of step-ID strings", context_focus_plan_value_type(raw.depends_on), "depends_on must be an array of predecessor step-ID strings.");
+		// An omitted/null dependency list has one unambiguous safe meaning: this
+		// step declares no prerequisites. Explicit non-array values still fail.
+		const dependencyValueIsBlank = raw.depends_on == null || (typeof raw.depends_on === "string" && !raw.depends_on.trim());
+		if (dependencyValueIsBlank) normalization.defaulted_dependency_lists++;
+		else if (!Array.isArray(raw.depends_on)) {
+			return context_focus_plan_validation_failure("invalid_dependency_list_type", basePath + ".depends_on", "array of step-ID strings or omitted for an independent step", context_focus_plan_value_type(raw.depends_on), "depends_on must be an array of predecessor step-ID strings. Omit it or use [] when the step is independent.");
 		}
+		const rawDependencies = Array.isArray(raw.depends_on) ? raw.depends_on : [];
 		const dependsOn = [];
-		for (let dependencyIndex = 0; dependencyIndex < raw.depends_on.length; dependencyIndex++) {
-			const dependencyValue = raw.depends_on[dependencyIndex];
+		for (let dependencyIndex = 0; dependencyIndex < rawDependencies.length; dependencyIndex++) {
+			const dependencyValue = rawDependencies[dependencyIndex];
 			const dependencyPath = basePath + ".depends_on[" + dependencyIndex + "]";
 			if (typeof dependencyValue !== "string" || !dependencyValue.trim()) {
 				return context_focus_plan_validation_failure("invalid_dependency_type", dependencyPath, "string containing a predecessor step_id", context_focus_plan_value_type(dependencyValue), "Each depends_on entry must be a predecessor step-ID string.");
@@ -8215,7 +8375,7 @@ function context_focus_validate_model_plan(args, existingPlan = null) {
 		if (typeof dependencyMode !== "string" || !["success", "terminal"].includes(dependencyMode)) {
 			return context_focus_plan_validation_failure("invalid_dependency_mode", basePath + ".dependency_mode", "success | terminal", context_focus_plan_value_type(dependencyMode), "dependency_mode must be success or terminal.");
 		}
-		if (raw.dependency_rationale !== undefined && typeof raw.dependency_rationale !== "string") {
+		if (raw.dependency_rationale != null && typeof raw.dependency_rationale !== "string") {
 			return context_focus_plan_validation_failure("invalid_dependency_rationale_type", basePath + ".dependency_rationale", "string", context_focus_plan_value_type(raw.dependency_rationale), "dependency_rationale must be a string.");
 		}
 		let dependencyRationale = typeof raw.dependency_rationale === "string" ? raw.dependency_rationale.trim() : "";
@@ -8287,8 +8447,9 @@ function context_focus_validate_model_plan(args, existingPlan = null) {
 	}
 	return {
 		ok: true,
-		plan: { schema_version: 1, objective: input.objective.trim(), execution_mode: mode, steps, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: "model_authored", serial_dependencies_confirmed: graphDiagnostics.serial_dependency_chain && input.confirm_serial_dependencies === true },
-		graph_diagnostics: graphDiagnostics
+		plan: { schema_version: 1, objective: input.objective.trim(), execution_mode: mode, steps, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), source: "model_authored", serial_dependencies_confirmed: graphDiagnostics.serial_dependency_chain && input.confirm_serial_dependencies === true, input_normalization: normalization },
+		graph_diagnostics: graphDiagnostics,
+		normalization
 	};
 }
 function context_focus_merge_revised_plan_steps(nextSteps, previousSteps) {
@@ -8479,8 +8640,41 @@ async function context_focus_offload_completed_steps(status) {
 	}
 }
 
+function context_focus_normalize_model_plan_arguments(args, task, pendingRequest, operation) {
+	const normalized = Object.assign({}, args || {});
+	const diagnostics = { objective_source: "model", execution_mode_source: "model", changes: [] };
+	if (operation === "plan" && !String(normalized.objective || "").trim()) {
+		const exactRequest = String(pendingRequest || context_management_get_task_request(task) || "").trim();
+		if (exactRequest) {
+			normalized.objective = exactRequest;
+			diagnostics.objective_source = "captured_user_request";
+			diagnostics.changes.push("objective_filled_from_captured_request");
+		}
+	}
+	if (operation === "revise_plan" && !String(normalized.objective || "").trim() && task && task.plan) {
+		const existingObjective = String(task.plan.objective || "").trim();
+		if (existingObjective) {
+			normalized.objective = existingObjective;
+			diagnostics.objective_source = "existing_plan";
+			diagnostics.changes.push("objective_preserved_from_existing_plan");
+		}
+	}
+	if (!String(normalized.execution_mode || "").trim() && Array.isArray(normalized.steps) && normalized.steps.length) {
+		normalized.execution_mode = normalized.steps.length === 1 ? "single_step" : "multi_step";
+		diagnostics.execution_mode_source = "derived_from_step_count";
+		diagnostics.changes.push("execution_mode_derived_from_step_count");
+	}
+	return { args: normalized, diagnostics };
+}
+
 async function context_focus_execute_task_plan(args) {
-	const operation = String(args && args.operation || "plan");
+	const operation = String(args && args.operation || "").trim();
+	if (!operation) return {
+		ok: false, status: "operation_required", failure_stage: "argument_validation",
+		expected_field: "operation", allowed_operations: ["plan", "revise_plan", "step_update"],
+		next_required_action: "resubmit_with_explicit_operation",
+		instruction: "Specify exactly one operation: plan to create the initial plan, revise_plan to change pending work, or step_update to record a step outcome. No operation was executed."
+	};
 	await context_management_request_capture_promise;
 	const sessionId = context_management_get_session_id();
 	await context_management_continuity_write;
@@ -8508,13 +8702,53 @@ async function context_focus_execute_task_plan(args) {
 	}
 	if (!task) return { ok: false, status: "active_task_missing", next_required_action: "restore_or_capture_request", instruction: "No durable active task matches the exact pending request. Lite restored the request from browser storage if available; do not start external work until the user request has been captured." };
 	if (operation === "plan" || operation === "revise_plan") {
-		if (operation === "plan" && task.plan && Array.isArray(task.plan.steps)) return { ok: false, status: "task_plan_already_exists", expected_operation: "step_update", available_operations: ["step_update", "revise_plan"], current_plan: task.plan, next_required_action: "continue_existing_plan", instruction: "An initial plan is already recorded. Continue it with step_update; use revise_plan only when new information genuinely changes pending work. Do not submit another initial plan." };
-		if (operation === "revise_plan" && (!task.plan || !Array.isArray(task.plan.steps))) return { ok: false, status: "task_plan_missing", expected_operation: "plan", available_operations: ["plan"], next_required_action: "create_initial_plan", instruction: "No initial plan exists yet. Submit operation=plan with the complete model-authored dependency graph before attempting a revision or step update." };
-		const validated = context_focus_validate_model_plan(args, operation === "revise_plan" ? task.plan : null);
-		if (!validated.ok) return { ok: false, status: validated.status || "invalid_task_plan", error: validated.error, error_code: validated.error_code || validated.status || "invalid_task_plan", error_detail: validated.error_detail || null, issues: validated.issues || [], graph_diagnostics: validated.graph_diagnostics || null, failure_stage: "argument_validation", instruction: validated.status === "dependency_review_required" ? "Review the graph diagnostics and revise the partial-order dependency graph. A single active step is a scheduling constraint only." : (validated.status === "dependency_rationale_required" ? "Add a string dependency_rationale to the dependent step, explaining the predecessor output required before it can begin." : "Correct the exact field identified by error_detail.path using error_detail.expected, then submit a new tool call. The plan was not saved and no provider operation was executed.") };
+		if (operation === "plan" && task.plan && Array.isArray(task.plan.steps)) {
+			const recoveredMeta = context_focus_recover_planning_meta_steps(task.plan, pendingRequest || context_management_get_task_request(task));
+			if (recoveredMeta.retired_step_ids.length || recoveredMeta.removed_dependency_edges) {
+				const recoveryActivation = context_focus_activate_next_ready_step(task.plan, sessionId);
+				if (!recoveryActivation.ok) return { ok: false, status: recoveryActivation.status, task_id: taskId, active_step_ids: recoveryActivation.active_step_ids || [], failure_stage: "task_state_invariant" };
+				const recoveredPlan = JSON.parse(JSON.stringify(task.plan));
+				await context_management_queue_continuity_update(sessionId, async mutableLedger => {
+					const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
+					if (!liveTask || !liveTask.plan) throw new Error("Existing plan disappeared while retiring planning-only steps.");
+					liveTask.plan = recoveredPlan;
+					liveTask.updated_at = new Date().toISOString();
+				});
+				task.plan = recoveredPlan;
+				const recoveredActive = context_focus_step_payload(recoveryActivation.step, task);
+				const recoveredReady = task.plan.steps.filter(step => step && step.status === "pending" && context_focus_step_dependencies_ready(step, task.plan.steps)).map(step => step.step_id);
+				return { ok: true, status: "task_plan_recovered", received_operation: operation, plan_present: true, plan_reused: true, task_id: taskId, retired_planning_step_ids: recoveredMeta.retired_step_ids, removed_administrative_dependency_edges: recoveredMeta.removed_dependency_edges, active_step: recoveredActive, ready_step_ids: recoveredReady, preferred_next_step_id: recoveredActive ? recoveredActive.step_id : (recoveredReady[0] || null), expected_operation: recoveredActive ? "execute_active_step" : "no_ready_work", next_required_action: recoveredActive ? "execute_active_step" : "no_ready_work", instruction: recoveredActive ? "Planning/setup metadata was retired without changing completed work. Lite atomically activated " + recoveredActive.step_id + ". Do not plan again or send another in_progress update. Immediately execute this active step's actual work." : "Planning metadata was retired. No substantive step is currently dependency-ready; inspect remaining genuine dependencies." };
+			}
+			const activation = context_focus_activate_next_ready_step(task.plan, sessionId);
+			if (!activation.ok) return { ok: false, status: activation.status, task_id: taskId, active_step_ids: activation.active_step_ids || [], failure_stage: "task_state_invariant" };
+			if (activation.started) {
+				const recoveredPlan = JSON.parse(JSON.stringify(task.plan));
+				await context_management_queue_continuity_update(sessionId, async mutableLedger => {
+					const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
+					if (!liveTask || !liveTask.plan) throw new Error("Existing task plan disappeared while activating its next ready step.");
+					liveTask.plan = recoveredPlan;
+					liveTask.updated_at = new Date().toISOString();
+				});
+				task.plan = recoveredPlan;
+			}
+			const activeStep = context_focus_step_payload(activation.step, task);
+			const ready = task.plan.steps.filter(step => step && step.status === "pending" && context_focus_step_dependencies_ready(step, task.plan.steps)).map(step => step.step_id);
+			return { ok: true, status: "task_plan_already_exists", received_operation: operation, plan_present: true, task_id: taskId, step_count: task.plan.steps.length, active_step: activeStep, ready_step_ids: ready, preferred_next_step_id: activeStep ? activeStep.step_id : (ready[0] || null), expected_operation: activeStep ? "execute_active_step" : (ready.length ? "start_ready_step" : "no_ready_work"), available_operations: ["step_update", "revise_plan"], next_required_action: activeStep ? "execute_active_step" : (ready.length ? "start_ready_step" : "no_ready_work"), plan_reused: true, instruction: activeStep ? "The existing plan is already recorded and its active step is " + activeStep.step_id + ". Do not plan again and do not send another in_progress update. Immediately perform the active step's actual work; the planner does not execute it." : (ready.length ? "The existing plan is reused and has no active step. Start preferred_next_step_id with step_update(status=in_progress) only because this response explicitly requires start_ready_step, then execute immediately." : "The existing plan is reused, but no pending step is dependency-ready. Inspect recorded predecessor outcomes; revise only if requested scope genuinely changed.") };
+		}
+		const normalizedPlanInput = context_focus_normalize_model_plan_arguments(args, task, pendingRequest, operation);
+		const planArgs = normalizedPlanInput.args;
+		if (operation === "revise_plan" && (!task.plan || !Array.isArray(task.plan.steps))) return { ok: false, status: "task_plan_missing", received_operation: operation, plan_present: false, expected_operation: "plan", available_operations: ["plan"], next_required_action: "create_initial_plan", planning_scope: "current_user_request_only", instruction: "No plan exists. Submit one concise operation=plan call for the current request, then follow next_required_action. Do not repeat planning." };
+		const validated = context_focus_validate_model_plan(planArgs, operation === "revise_plan" ? task.plan : null, pendingRequest || context_management_get_task_request(task));
+		if (!validated.ok) return { ok: false, status: validated.status || "invalid_task_plan", received_operation: operation, task_id: taskId, plan_present: !!(task && task.plan && Array.isArray(task.plan.steps)), error: validated.error, error_code: validated.error_code || validated.status || "invalid_task_plan", error_detail: validated.error_detail || null, issues: validated.issues || [], graph_diagnostics: validated.graph_diagnostics || null, failure_stage: "argument_validation", next_required_action: "correct_plan_arguments", instruction: validated.status === "dependency_review_required" ? "Review the graph diagnostics and revise only genuine prerequisites. A single active step is a scheduling constraint, not a dependency." : (validated.status === "dependency_rationale_required" ? "Add one concise string dependency_rationale to the dependent step, explaining the predecessor output required before it can begin." : "Correct only the field identified by error_detail.path using error_detail.expected, then submit one corrected tool call. The plan was not saved and no provider operation was executed. Do not restart planning or narrate the correction.") };
 		let plan = validated.plan;
+		const initialPlanningMetadata = operation === "plan"
+			? context_focus_recover_planning_meta_steps(plan, pendingRequest || context_management_get_task_request(task))
+			: { retired_step_ids: [], removed_dependency_edges: 0 };
+		if (operation === "plan" && !plan.steps.some(step => step && ["pending", "in_progress"].includes(String(step.status || "pending")))) {
+			return { ok: false, status: "no_substantive_work_steps", received_operation: operation, failure_stage: "argument_validation", plan_saved: false, retired_planning_step_ids: initialPlanningMetadata.retired_step_ids, next_required_action: "submit_plan_with_executable_work", instruction: "The submitted plan contained only planning/setup bookkeeping steps. Define the requested outcome in objective; make each step a substantive operation or analysis with an observable result. Lite does not schedule objective-definition, plan-writing, tool-discovery, or routine project-setup as work unless the user explicitly requested that deliverable." };
+		}
 		if (operation === "revise_plan") {
-			if (!task.plan || !Array.isArray(task.plan.steps)) return { ok: false, status: "task_plan_missing", expected_operation: "plan", available_operations: ["plan"], next_required_action: "create_initial_plan", instruction: "No initial plan exists yet. Submit operation=plan with the complete model-authored dependency graph before attempting a revision or step update." };
+			if (!task.plan || !Array.isArray(task.plan.steps)) return { ok: false, status: "task_plan_missing", expected_operation: "plan", available_operations: ["plan"], next_required_action: "create_initial_plan", instruction: "No plan exists. Submit one initial operation=plan call before step updates; use the captured request as the objective if omitted." };
 			for (const oldStep of task.plan.steps) {
 				if (!["pending", "failed", "blocked"].includes(String(oldStep.status || "pending"))) {
 					const replacement = plan.steps.find(step => step.step_id === oldStep.step_id);
@@ -8527,8 +8761,15 @@ async function context_focus_execute_task_plan(args) {
 			plan.created_at = task.plan.created_at || plan.created_at;
 			plan.revision = Number(task.plan.revision || 1) + 1;
 		} else if (task.plan) {
-			return { ok: false, status: "task_plan_already_exists", expected_operation: "revise_plan", available_operations: ["revise_plan", "step_update"], current_plan: task.plan, next_required_action: "use_existing_plan_or_revise", instruction: "An initial plan is already recorded. Continue using its dependency graph and update step progress with step_update; use revise_plan only when new information genuinely changes pending work. Do not submit another initial plan." };
+			const active = task.plan.steps.find(step => step && step.status === "in_progress") || null;
+			const ready = task.plan.steps.filter(step => step && step.status === "pending" && context_focus_step_dependencies_ready(step, task.plan.steps)).map(step => step.step_id);
+			const activePayload = active ? context_focus_step_payload(active, task) : null;
+			return { ok: false, status: "task_plan_already_exists", received_operation: operation, task_id: taskId, plan_present: true, step_count: task.plan.steps.length, active_step: activePayload, ready_step_ids: ready, preferred_next_step_id: ready[0] || null, expected_operation: active ? "execute_active_step" : "step_update", available_operations: ["step_update", "revise_plan"], next_required_action: active ? "execute_active_step" : (ready.length ? "start_ready_step" : "continue_existing_plan"), instruction: active ? "The existing plan is recorded and step " + active.step_id + " is already in_progress. Execute its actual work now; do not plan again or wait. Record the actual result on this step." : (ready.length ? "The existing plan is already recorded. Do not resubmit planning. Start preferred_next_step_id with step_update(status=in_progress), then immediately execute its actual work." : "The existing plan is recorded. Continue the active step or record its real outcome; revise only if pending scope genuinely changes.") };
 		}
+		const effectiveGraphDiagnostics = context_focus_analyze_plan_graph(plan.steps);
+		const initialReadyStepIds = plan.steps.filter(step => step && step.status === "pending" && context_focus_step_dependencies_ready(step, plan.steps)).map(step => step.step_id);
+		const activation = context_focus_activate_next_ready_step(plan, sessionId);
+		if (!activation.ok) return { ok: false, status: activation.status, task_id: taskId, active_step_ids: activation.active_step_ids || [], failure_stage: "task_state_invariant" };
 		const planToSave = JSON.parse(JSON.stringify(plan));
 		await context_management_queue_continuity_update(sessionId, async mutableLedger => {
 			const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
@@ -8538,24 +8779,42 @@ async function context_focus_execute_task_plan(args) {
 			liveTask.updated_at = new Date().toISOString();
 		});
 		task.plan = planToSave;
-		const initialReadyStepIds = plan.steps.filter(step => step && step.status === "pending" && context_focus_step_dependencies_ready(step, plan.steps)).map(step => step.step_id);
+		const normalization = validated.normalization || {};
+		const normalizationWarnings = [];
+		if (normalization.defaulted_dependency_lists) normalizationWarnings.push(String(normalization.defaulted_dependency_lists) + " omitted dependency list(s) were treated as independent steps.");
+		if (normalization.ignored_nested_step_groups) normalizationWarnings.push(String(normalization.ignored_nested_step_groups) + " nested step group(s) were ignored; only the flat top-level steps were recorded.");
+		if (normalization.ignored_step_operation_fields) normalizationWarnings.push("Per-step operation fields were ignored; operation belongs to the planner call, not an individual step.");
+		const activeStep = context_focus_step_payload(activation.step, task);
+		const remainingReadyStepIds = plan.steps.filter(step => step && step.status === "pending" && context_focus_step_dependencies_ready(step, plan.steps)).map(step => step.step_id);
 		return {
 			ok: true, status: operation === "plan" ? "task_plan_recorded" : "task_plan_revised",
-			task_id: taskId, execution_mode: plan.execution_mode, objective: plan.objective,
-			steps: plan.steps.map(step => ({ step_id: step.step_id, description: step.description, depends_on: step.depends_on, dependency_rationale: step.dependency_rationale, dependency_mode: step.dependency_mode || "success", focus_disposition: step.focus_disposition, status: step.status })),
-			graph_diagnostics: validated.graph_diagnostics,
-			initial_ready_step_ids: initialReadyStepIds,
-			expected_operation: "step_update", next_required_action: initialReadyStepIds.length ? "start_ready_step" : "none",
-			instruction: "The plan is now durably recorded. Select any initial_ready_step_ids entry. First call step_update for that step with status=in_progress; that call only records bookkeeping state and does not execute the work. Immediately afterward perform the described operation: if it requires external or tool-mediated work, invoke the actual provider/MCP tool in a separate structured tool call using its currently registered definition and schema; if it is model-only analysis or reasoning, perform it in this generation. Do not wait after registering the step. Once the actual operation finishes, update the same step as completed with verified handoff data or failed/blocked with a non-empty actual reason. After every outcome update, select any newly dependency-ready step. A downstream step with dependency_mode=terminal becomes ready after every predecessor is completed, failed or blocked; use this for partial synthesis and explicitly preserve missing-input limitations. Never mark a failed retrieval as completed. After each outcome, select any newly dependency-ready sibling; independent siblings may be executed in any order despite Lite's one-active-step transcript rule. Lite offloads only completed steps explicitly marked summary/reference when Context Focus is activated."
+			received_operation: operation, task_id: taskId, execution_mode: plan.execution_mode,
+			objective: plan.objective, step_count: plan.steps.length,
+			graph_diagnostics: { dependency_edge_count: effectiveGraphDiagnostics.dependency_edge_count, maximum_ready_width: effectiveGraphDiagnostics.maximum_ready_width, initially_ready_step_ids: initialReadyStepIds },
+			plan_input_normalization: normalizedPlanInput.diagnostics,
+			input_normalization: normalization, normalization_warnings: normalizationWarnings,
+		planning_metadata_normalization: initialPlanningMetadata,
+			plan_present: true, persisted: true, initial_ready_step_ids: initialReadyStepIds,
+			active_step: activeStep, ready_step_ids: remainingReadyStepIds,
+			preferred_next_step_id: activeStep ? activeStep.step_id : (remainingReadyStepIds[0] || null),
+			expected_operation: activeStep ? "execute_active_step" : "no_ready_work",
+			next_required_action: activeStep ? "execute_active_step" : "no_ready_work",
+			instruction: activeStep ? "Plan saved. The active_step is READY TO EXECUTE, not a background job. Its internal ledger_status is in_progress only to reserve the single execution slot. Immediately perform the actual work now: invoke the real provider/MCP operation using the current registered schema, or perform model-only analysis. Do not send another in_progress update, do not wait, and do not claim an operation was launched until an actual structured provider/tool call occurs. After the actual result, call step_update on this same step to record completed, failed or blocked." : "Plan saved, but no step is currently executable. Inspect the dependency graph and recorded outcomes; do not claim work started."
 		};
 	}
 	if (operation !== "step_update") return { ok: false, status: "unknown_operation", operation };
-	if (!task.plan || !Array.isArray(task.plan.steps)) return { ok: false, status: "task_plan_required", expected_operation: "plan", available_operations: ["plan"], next_required_action: "create_initial_plan", instruction: "No initial plan exists yet. First submit operation=plan with a model-authored single_step or multi_step dependency graph; then start and execute its steps." };
+	if (!task.plan || !Array.isArray(task.plan.steps)) return { ok: false, status: "task_plan_required", received_operation: operation, plan_present: false, expected_operation: "plan", available_operations: ["plan"], next_required_action: "create_initial_plan", planning_scope: "current_user_request_only", instruction: "No plan exists. Submit one concise operation=plan call for this request, then follow next_required_action. Do not repeat planning." };
 	const stepId = String(args.step_id || "");
 	const nextStatus = String(args.status || "");
 	const step = task.plan.steps.find(item => item && item.step_id === stepId);
-	if (!step) return { ok: false, status: "unknown_step", step_id: stepId };
-	if (!["in_progress", "completed", "blocked", "failed"].includes(nextStatus)) return { ok: false, status: "invalid_step_status", step_id: stepId };
+	if (!step) return { ok: false, status: "unknown_step", step_id: stepId, expected_field: "step_id", next_required_action: "use_a_step_id_from_the_persisted_plan", instruction: "Use an exact step_id returned by the recorded plan. No task state was changed." };
+	if (!["in_progress", "completed", "blocked", "failed"].includes(nextStatus)) return {
+		ok: false, status: nextStatus ? "invalid_step_status" : "step_status_required", step_id: stepId,
+		received_status: nextStatus || null, expected_field: "status",
+		allowed_statuses: ["in_progress", "completed", "failed", "blocked"],
+		next_required_action: "resubmit_step_update_with_valid_status",
+		instruction: "For a pending ready step, use status=in_progress only when Lite explicitly requires start_ready_step. For the active step after actual work, use completed, failed or blocked with evidence/summary/reason. No task state was changed. Do not submit another plan."
+	};
 	if (step.status === "completed") return { ok: false, status: "step_already_completed", step_id: stepId, focus_ref: step.focus_ref || "" };
 	if (["failed", "blocked"].includes(nextStatus)) {
 		if (step.status !== "in_progress") return { ok: false, status: "step_was_not_started", step_id: stepId, instruction: "Start this step as in_progress before recording a failed or blocked outcome. A terminal outcome must correspond to an attempted step." };
@@ -8568,7 +8827,7 @@ async function context_focus_execute_task_plan(args) {
 			const otherRunning = task.plan.steps.find(item => item && item.step_id !== stepId && item.status === "in_progress");
 			if (otherRunning) return {
 				ok: false, status: "another_step_in_progress", active_step_id: otherRunning.step_id,
-				active_step: { step_id: otherRunning.step_id, description: String(otherRunning.description || ""), depends_on: Array.isArray(otherRunning.depends_on) ? otherRunning.depends_on.slice() : [], dependency_mode: otherRunning.dependency_mode || "success", status: "in_progress" },
+				active_step: context_focus_step_payload(otherRunning, task),
 				expected_operation: "execute_active_step", next_required_action: "execute_active_step",
 				instruction: "The active step is already registered. The planner only records task state; it does not invoke provider tools or start background work. Immediately perform the operation described by active_step. If it requires external or tool-mediated work, invoke the actual provider/MCP tool using its registered schema; if it is model-only analysis or reasoning, perform it now. Do not wait merely because the step is in_progress, and do not register another step. After the actual tool result returns, update this same active step as completed, failed or blocked."
 			};
@@ -8583,7 +8842,9 @@ async function context_focus_execute_task_plan(args) {
 				const dependency = task.plan.steps.find(item => item && item.step_id === dep);
 				return { step_id: dep, status: dependency ? String(dependency.status || "pending") : "missing" };
 			});
-			return { ok: false, status: "dependencies_not_satisfied", step_id: stepId, dependency_mode: dependencyMode, unmet_dependencies: unmet, unmet_dependency_states: unmetStates, instruction: dependencyMode === "terminal" ? "Wait until every predecessor has a recorded terminal outcome: completed, failed or blocked. Then start this step and explicitly account for any failed/blocked inputs." : "This step requires successful predecessor outputs. Complete the listed predecessor steps before starting it." };
+			const activePrerequisite = task.plan.steps.find(item => item && item.status === "in_progress" && unmet.includes(item.step_id));
+			const nextPrerequisites = unmetStates.filter(item => item.status === "pending").map(item => item.step_id);
+			return { ok: false, status: "dependencies_not_satisfied", step_id: stepId, dependency_mode: dependencyMode, unmet_dependencies: unmet, unmet_dependency_states: unmetStates, active_prerequisite_step_id: activePrerequisite ? activePrerequisite.step_id : null, next_required_action: activePrerequisite ? "execute_active_step" : (nextPrerequisites.length ? "start_ready_prerequisite" : "resolve_dependency_outcomes"), preferred_next_step_id: activePrerequisite ? activePrerequisite.step_id : (nextPrerequisites[0] || null), instruction: activePrerequisite ? "This step is blocked by an unfinished prerequisite. Immediately execute the already-active prerequisite " + activePrerequisite.step_id + "; do not wait and do not start this dependent step." : (nextPrerequisites.length ? "This step is blocked by pending prerequisites. Continue with a dependency-ready prerequisite step: " + nextPrerequisites.join(", ") + ". Lite normally activates the next ready prerequisite automatically after each recorded outcome; use step_update(status=in_progress) only if the response explicitly requires start_ready_step." : (dependencyMode === "terminal" ? "Record an actual completed, failed or blocked outcome for each listed prerequisite. Do not start this dependent step until every predecessor has a terminal outcome, and explicitly account for failed/blocked inputs." : "This step requires successful predecessor outputs. Complete the listed prerequisites before starting it; failed/blocked prerequisites do not satisfy success dependencies.")) };
 		}
 	}
 	const now = new Date().toISOString();
@@ -8597,14 +8858,14 @@ async function context_focus_execute_task_plan(args) {
 	if (nextStatus === "in_progress") {
 		if (step.status === "in_progress") return {
 			ok: true, status: "step_already_in_progress", task_id: taskId, step_id: stepId,
-			active_step: { step_id: stepId, description: String(step.description || ""), depends_on: Array.isArray(step.depends_on) ? step.depends_on.slice() : [], dependency_mode: step.dependency_mode || "success", status: "in_progress" },
+			active_step: context_focus_step_payload(step, task),
 			expected_operation: "execute_active_step", next_required_action: "execute_active_step",
-			instruction: "This step is already registered as in_progress. That is a durable bookkeeping state, not evidence that an external operation was launched. Inspect the transcript for an actual provider/tool invocation and matching result. If this step requires external or tool-mediated work and none was issued, immediately invoke the actual provider/MCP operation using its current registered schema. If it is model-only analysis or reasoning, perform it now. Do not wait or start another step. After the actual result returns, update this same step."
+			instruction: "This step is reserved in the scheduler. Follow active_step.execution_state: not_dispatched means immediately execute the real provider/MCP operation or model-only work now; tool_call_observed_result_not_recorded means reconcile that exact invocation and do not duplicate a non-idempotent call; tool_result_observed means inspect the returned result and record its factual outcome. The in_progress ledger status is not a running background job. Do not wait or start another step."
 		};
 		step.status = "in_progress";
 		step.started_at = now;
 		step.transcript_session_id = sessionId;
-		step.transcript_start_index = Array.isArray(gametext_arr) ? gametext_arr.length : null;
+		step.transcript_start_index = Array.isArray(gametext_arr) ? gametext_arr.length + 1 : null;
 	} else if (nextStatus === "completed") {
 		if (step.status !== "in_progress") return { ok: false, status: "step_was_not_started", step_id: stepId, instruction: "Mark the step in_progress before performing it, then completed after its work finishes." };
 		const summary = String(args.result_summary || "").trim();
@@ -8630,19 +8891,24 @@ async function context_focus_execute_task_plan(args) {
 	}
 	task.plan.updated_at = now;
 	task.updated_at = now;
-	const updatedStep = JSON.parse(JSON.stringify(step));
+	let activationAfterOutcome = { ok: true, status: "active_step_exists", step: nextStatus === "in_progress" ? step : null, started: false };
+	if (nextStatus !== "in_progress") activationAfterOutcome = context_focus_activate_next_ready_step(task.plan, sessionId, now);
+	if (!activationAfterOutcome.ok) return { ok: false, status: activationAfterOutcome.status, task_id: taskId, active_step_ids: activationAfterOutcome.active_step_ids || [], failure_stage: "task_state_invariant", instruction: "More than one step is marked in_progress. Preserve the existing state and repair the plan before starting further work." };
+	const planToPersist = JSON.parse(JSON.stringify(task.plan));
 	await context_management_queue_continuity_update(sessionId, async mutableLedger => {
 		const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
-		const liveStep = liveTask && liveTask.plan && Array.isArray(liveTask.plan.steps) ? liveTask.plan.steps.find(item => item && item.step_id === stepId) : null;
+		if (!liveTask || !liveTask.plan || !Array.isArray(liveTask.plan.steps)) throw new Error("Step plan disappeared while progress was being saved: " + stepId);
+		const liveStep = liveTask.plan.steps.find(item => item && item.step_id === stepId);
 		if (!liveStep) throw new Error("Step disappeared while progress was being saved: " + stepId);
-		if (liveStep.status === "completed" && updatedStep.status !== "completed") throw new Error("A completed step cannot be reopened.");
-		Object.assign(liveStep, updatedStep);
+		if (liveStep.status === "completed" && step.status !== "completed") throw new Error("A completed step cannot be reopened.");
+		liveTask.plan = planToPersist;
 		liveTask.plan.updated_at = now;
 		liveTask.updated_at = now;
 	});
-	Object.assign(step, updatedStep);
+	task.plan = planToPersist;
+	const persistedUpdatedStep = task.plan.steps.find(item => item && item.step_id === stepId) || step;
 	let focused = 0;
-	if (nextStatus === "completed" && step.focus_disposition !== "retain") {
+	if (nextStatus === "completed" && persistedUpdatedStep.focus_disposition !== "retain") {
 		let status = context_management_last_status;
 		try {
 			status = await context_management_request("GET", "status", null, sessionId);
@@ -8655,22 +8921,23 @@ async function context_focus_execute_task_plan(args) {
 	const readyStepIds = task.plan.steps
 		.filter(item => item && item.status === "pending" && context_focus_step_dependencies_ready(item, task.plan.steps))
 		.map(item => item.step_id);
-	const nextReadyAction = readyStepIds.length ? "start_next_ready_step" : "none";
-	const activeStepPayload = { step_id: stepId, description: String(step.description || ""), depends_on: Array.isArray(step.depends_on) ? step.depends_on.slice() : [], dependency_mode: step.dependency_mode || "success", status: step.status };
+	const activeAfterUpdate = task.plan.steps.find(item => item && item.status === "in_progress") || null;
+	const activeStepPayload = context_focus_step_payload(activeAfterUpdate, task);
+	const nextAction = activeStepPayload ? "execute_active_step" : (readyStepIds.length ? "start_ready_step" : "none");
 	return {
 		ok: true, status: "step_" + nextStatus, task_id: taskId, step_id: stepId,
-		step_status: step.status, focus_disposition: step.focus_disposition,
-		focus_state: step.focus_state, focus_ref: step.focus_ref || "", focus_sha256: step.focus_sha256 || "",
-		focused_steps: focused, result_summary: step.result_summary || "", result_reference: step.result_reference || "", status_reason: step.status_reason || "",
+		step_status: persistedUpdatedStep.status, focus_disposition: persistedUpdatedStep.focus_disposition,
+		focus_state: persistedUpdatedStep.focus_state, focus_ref: persistedUpdatedStep.focus_ref || "", focus_sha256: persistedUpdatedStep.focus_sha256 || "",
+		focused_steps: focused, result_summary: persistedUpdatedStep.result_summary || "", result_reference: persistedUpdatedStep.result_reference || "", status_reason: persistedUpdatedStep.status_reason || "",
 		ready_step_ids: readyStepIds,
-		active_step: nextStatus === "in_progress" ? activeStepPayload : null,
-		expected_operation: nextStatus === "in_progress" ? "execute_active_step" : nextReadyAction,
-		next_required_action: nextStatus === "in_progress" ? "execute_active_step" : nextReadyAction,
-		instruction: nextStatus === "in_progress"
-			? "The step is now durably registered as in_progress. This local state update does not execute the work or start a background job. Immediately perform the actual work described by this step. If it requires external or tool-mediated work, invoke the provider/MCP tool in a separate structured tool call using its currently registered definition and schema; if it is model-only analysis or reasoning, perform it now. Do not wait and do not start another step. After its real tool result returns, update this same step as completed with verified result_summary/result_reference as required, or mark it failed/blocked if execution genuinely cannot proceed."
-			: (readyStepIds.length
-				? "The step outcome is durably recorded as " + nextStatus + ". Newly ready pending steps are: " + readyStepIds.join(", ") + ". Select one ready step, register it as in_progress, and immediately execute its actual work; the state update itself performs no external work. For any failed/blocked predecessor accepted by dependency_mode=terminal, use the recorded status_reason as an explicit evidence gap; do not represent that predecessor as successful."
-				: (nextStatus === "completed" ? "The step completion is durable. No dependent work is ready yet. Do not force downstream steps past their declared dependency policy." : "The terminal outcome is durable. No downstream step is ready yet. Preserve the failure/block reason; do not mark downstream work completed or bypass its dependency policy."))
+		preferred_next_step_id: activeStepPayload ? activeStepPayload.step_id : (readyStepIds[0] || null),
+		active_step: activeStepPayload,
+		next_step_auto_activated: !!(activationAfterOutcome && activationAfterOutcome.started),
+		expected_operation: nextAction,
+		next_required_action: nextAction,
+		instruction: activeStepPayload
+			? (activationAfterOutcome.started ? "The previous step outcome is durably recorded and Lite has atomically activated the next dependency-ready step " + activeStepPayload.step_id + ". Do not call step_update to start it. Immediately perform its actual work using the appropriate provider/MCP tool or model reasoning. After the real result, update that active step." : "This step is durably active. Immediately perform its actual work using the appropriate provider/MCP tool or model reasoning. Do not wait or start another step. After the real result, update that active step.")
+			: (readyStepIds.length ? "The outcome is durable, but no step was auto-activated. Start preferred_next_step_id with operation=step_update, status=in_progress, then immediately execute it." : (nextStatus === "completed" ? "The step completion is durable. No dependency-ready work remains." : "The terminal outcome is durable. No dependency-ready work remains; preserve the factual failure/block reason."))
 	};
 }
 
@@ -13272,10 +13539,11 @@ function MCPToolCatalogSchemaInjectionInstruction() {
 		: "Cached MCP function-schema injection is disabled. Provider definitions remain in the local cache but are not exposed to model generations. Enable 'Inject cached MCP function definitions' in Lite settings to expose relevant cached definitions.";
 }
 function MCPToolCatalogResolveInstruction(forceRefresh, cachePersisted, hasEnabledMatch, hasMatch, exactName) {
-	if (hasMatch && !hasEnabledMatch && exactName) return "The requested tool exists but is disabled in user settings. Do not invoke it; enable the tool first.";
-	if (forceRefresh) return (cachePersisted ? "The MCP catalog refresh completed and was persisted. " : "The MCP catalog refresh completed for this session, but IndexedDB persistence failed. ") + MCPToolCatalogSchemaInjectionInstruction() + " No provider operation was executed by the refresh itself.";
-	if (hasEnabledMatch) return "A matching tool was found in the cached catalog. " + MCPToolCatalogSchemaInjectionInstruction() + " Invoke a provider tool only when its actual structured definition is exposed to the current generation.";
-	return "No matching cached tool definition was found. Do not invent a tool name or simulate execution.";
+	const planningNote = " This was control-plane tool/schema discovery only; it does not require a task plan and is not a step in the user's work plan. Once the real provider operation is identified, create the smallest plan for that requested operation before invoking it when Context Focus is enabled.";
+	if (hasMatch && !hasEnabledMatch && exactName) return "The requested tool exists but is disabled in user settings. Do not invoke it; enable the tool first." + planningNote;
+	if (forceRefresh) return (cachePersisted ? "The MCP catalog refresh completed and was persisted. " : "The MCP catalog refresh completed for this session, but IndexedDB persistence failed. ") + MCPToolCatalogSchemaInjectionInstruction() + " No provider operation was executed by the refresh itself." + planningNote;
+	if (hasEnabledMatch) return "A matching tool was found in the cached catalog. " + MCPToolCatalogSchemaInjectionInstruction() + " Invoke a provider tool only when its actual structured definition is exposed to the current generation." + planningNote;
+	return "No matching cached tool definition was found. Do not invent a tool name or simulate execution." + planningNote;
 }
 function MCPToolCatalogAutoDiscoverEnabled() {
 	return MCPToolCatalogEnabled() && !!(localsettings && localsettings.mcp_tool_catalog_discover_missing !== false);
@@ -14926,6 +15194,11 @@ function MCPToolCatalogBuildNotExecutedResponse(requestedToolName, resolution, f
 			provider_result_received: false,
 			reason_code: String(failureContext || "tool_route_missing")
 		},
+		task_planning: {
+			required_for_resolution: false,
+			reason: "control_plane_tool_name_or_schema_discovery",
+			next_plan_scope: "the_user_requested_provider_operation"
+		},
 		reason,
 		resolution: {
 			ok: resolution.ok === true,
@@ -14943,9 +15216,9 @@ function MCPToolCatalogBuildNotExecutedResponse(requestedToolName, resolution, f
 		// Backward-compatible summary field; reason.next_action is the authoritative
 		// detailed instruction for deciding what to retry and with which arguments.
 		next_action: retryable ? reason.next_action : "report_tool_unavailable_or_disabled",
-		instruction: retryable
+		instruction: (retryable
 			? "CRITICAL: The requested provider operation was NOT executed. Use the structured reason object to decide the next step. If reason.retry_decision is retry_with_candidate_tool, invoke reason.target_tool with a NEW argument object constructed from its schema. If it is select_candidate_then_retry, select one candidate first. Do not call the original missing name again, do not blindly reuse its arguments, Do not claim success, and do not invent document_id, chunk_id, finding_id, or other result identifiers."
-			: "CRITICAL: The requested provider operation was NOT executed. Follow reason.retry_decision and reason.next_action. Do not repeat the original call unchanged. Do not claim success or invent document_id, chunk_id, finding_id, or other result identifiers."
+			: "CRITICAL: The requested provider operation was NOT executed. Follow reason.retry_decision and reason.next_action. Do not repeat the original call unchanged. Do not claim success or invent document_id, chunk_id, finding_id, or other result identifiers.") + " This automatic tool-name/schema resolution is control-plane discovery and does not require a task plan. Once the actual target operation and schema are known, create only the smallest plan for the user's requested work before executing that target when Context Focus is enabled."
 	};
 }
 
@@ -15129,37 +15402,52 @@ async function MCPToolCatalogResolveNeededTool(args) {
 	};
 }
 
+function MCPContextTaskPlanningGuidance() {
+	return "TASK PLANNING: Plan only the user's requested outcome. The objective field captures the request; planning itself, tool discovery, project setup, progress narration, waiting, and routine checkpointing are not work steps unless the user explicitly requested one as a deliverable. For one atomic operation, use one step. For genuinely multi-stage work, use a compact flat graph of separately completable workstreams; do not create a step for every query, search, file, tool call, or persistence action. Keep iterative activities inside the relevant workstream. Each top-level step is a work unit with an observable result. Use depends_on only for real prerequisites; omit it or use [] for independent work. Use terminal for synthesis that can use available results after every predecessor reaches a recorded outcome; use success when every predecessor must succeed. Reuse the user's project. Submit one concise plan. IMPORTANT STATE DISTINCTION: Lite's active_step.status=ready_to_execute means the work has not been launched; ledger_status=in_progress only reserves the scheduler slot. After a successful plan call, immediately invoke the real provider/MCP operation or perform model-only work. Do not wait, do not send another in_progress update for a reserved step, and do not narrate hypothetical execution. After actual work returns, record the real outcome. On continuation, inspect execution_state: not_dispatched means execute now; tool_call_observed means reconcile the matching result; tool_result_observed means record the outcome. Never claim execution without actual dispatch/result evidence.";
+}
+
+function MCPToolIsPlanningControlPlaneCall(toolName) {
+	// The planner is the bootstrap mechanism for the plan gate itself. It must
+	// always be allowed to create the initial plan; otherwise the gate would
+	// require a plan before permitting the only tool that can create one.
+	return toolName === MCP_CONTEXT_TASK_PLAN_TOOL_NAME
+		|| toolName === MCP_CATALOG_RESOLVER_NAME
+		|| toolName === MCP_BACKEND_DISCOVERY_TOOL_NAME;
+}
+
 function MCPContextTaskPlanToolDefinition() {
 	return {
 		type: "function",
 		function: {
 			name: MCP_CONTEXT_TASK_PLAN_TOOL_NAME,
-			description: "REQUIRED LOCAL TASK-STRUCTURE AND PROGRESS TOOL FOR CONTEXT FOCUS. EXECUTION CONTRACT: This tool only records task plans and progress; it never invokes a provider/MCP tool, performs the described work, or starts a background job. After a successful step_update with status=in_progress, immediately perform the work described by that active step. If it requires external or tool-mediated work, invoke the actual provider/MCP tool in a separate structured tool call using the currently registered tool definition and schema; if it is model-only analysis or reasoning, perform it in the next generation. Do not wait merely because the step is marked in_progress. Do not mark a second step in_progress while another is active. If the result is another_step_in_progress, execute the returned active_step; do not wait and do not try to start a sibling. Only use an asynchronous wait/poll sequence when the actual provider tool returns a job identifier and documented polling instructions. After the provider result is received, record that same step as completed with verified handoff data, or failed/blocked with the actual failure reason. Before the first external/provider tool call for a user request, classify it as single_step or multi_step and record a model-authored plan. Decompose at meaningful, independently completable work and handoff boundaries: keep tightly coupled actions together, but represent genuinely independent workstreams or independently actionable inputs as sibling steps when each can produce a separately verifiable result. Do not split mechanically just because there are many URLs, files, records or items; equally, do not keep independent work bundled merely because the inputs arrived in one request. The dependency graph is a partial order, not a preferred execution sequence. Add a depends_on edge ONLY when the dependent step genuinely requires an output, decision or artifact from that predecessor before it can begin, or when the user explicitly mandates that predecessor-first order. Do not add edges because items were listed in order, one operation failed, calls are executed serially, or Lite permits only one active step at a time. Independent steps must have no edges between them and remain selectable in any order. A later comparison, synthesis or aggregation step may depend on all relevant independent result-producing steps. Each dependent step has dependency_mode: success (default), which requires every predecessor to be completed, or terminal, which permits the step to start after every predecessor reaches completed, failed or blocked. Use terminal when a synthesis/aggregation can validly proceed with available results while documenting unavailable inputs; downstream work must preserve failed/blocked outcomes as evidence gaps, never as successes. Canonical shape: independent steps `source_a` and `source_b` each use `depends_on: []`; `synthesis` uses `depends_on` containing the step IDs `source_a` and `source_b` and carries its own `dependency_rationale`; `persist` uses `depends_on` containing the step ID `synthesis` and carries its own rationale. When synthesis should proceed after every source has a recorded outcome, including failed retrievals, set `dependency_mode: \"terminal\"` on the synthesis step; retain the default `success` mode for steps that require successful predecessor outputs. Every dependent step must provide dependency_rationale explaining what is needed from each predecessor, or which explicit user-mandated sequencing constraint applies, and why the step cannot start earlier. Plans of three or more steps that form a single serial chain are held for dependency review; remove artificial edges or set confirm_serial_dependencies=true only after verifying that every edge is a real prerequisite. Lite's one-active-step rule protects non-overlapping transcript ranges; it is a scheduler constraint, not a task dependency. Choose a useful subtask granularity: each step should have a distinct completion condition and a result that can be retained, summarized or referenced; avoid both micro-step proliferation and one oversized step that hides independently finishable work. For each step choose focus_disposition: retain when downstream work needs the full transcript/result; summary when a concise handoff is sufficient; reference when a durable artifact/reference is sufficient. You may initially select retain when unsure, then choose retain/summary/reference in the step_update completion call after inspecting the actual result. Mark a step in_progress before its work and completed after it finishes, supplying result_summary or result_reference when required. Lite validates dependencies, records progress durably, and offloads only model-designated completed steps when Context Focus is activated. Use revise_plan when new information changes the work breakdown; preserve definitions/state for started or completed steps. This tool is local to Lite and does not require ContextVault or an MCP provider.",
+			description: MCPContextTaskPlanningGuidance() + " EXECUTION CONTRACT: This tool records the model-authored plan and step outcomes; it does not execute provider work. Submit operation=plan once. Saving a valid plan reserves the first dependency-ready step in the internal ledger but does not launch it. The returned active_step.status is ready_to_execute; ledger_status=in_progress means only that Lite reserved the single execution slot. If execution_state=not_dispatched and next_required_action=execute_work_now, immediately invoke the actual provider/MCP operation using its currently registered schema, or perform model-only analysis. Never say you are waiting for the step result unless an actual structured tool call was dispatched and a corresponding result is genuinely outstanding. After a real result, call step_update once with completed, failed, or blocked and the corresponding evidence/summary/reference/reason. Lite then reserves the next dependency-ready step and returns it as ready_to_execute. Do NOT send a separate step_update(status=in_progress) for an already reserved step. Use step_update(status=in_progress) only when Lite explicitly returns next_required_action=start_ready_step. Use revise_plan only when requested scope genuinely changes. Planner tool results are bookkeeping, not provider execution evidence. Never claim execution without an actual tool call/result.",
 			parameters: {
 				type: "object",
 				properties: {
-					operation: { type: "string", enum: ["plan", "revise_plan", "step_update"], description: "Use plan exactly once to create the initial dependency graph. After a plan exists, use step_update to progress its steps and revise_plan only to change the structure of pending work. The tool response returns expected_operation when the requested operation does not match the task's current state. A successful in_progress update means the work is ready to execute; it does not mean that the external operation has begun." },
-					objective: { type: "string", description: "The overall requested outcome in the model's own operational terms." },
-					execution_mode: { type: "string", enum: ["single_step", "multi_step"], description: "The model's classification of whether the user request needs one atomic step or multiple work steps." },
+					operation: { type: "string", enum: ["plan", "revise_plan", "step_update"], description: "Required. plan creates the initial plan and automatically activates its first ready step; step_update records the actual outcome of the active step or performs an explicitly requested recovery activation; revise_plan changes pending work only. Follow active_step and next_required_action." },
+					objective: { type: "string", description: "Overall outcome. For plan, Lite fills an omitted value from the exact captured user request; for revise_plan, it preserves the existing objective." },
+					execution_mode: { type: "string", enum: ["single_step", "multi_step"], description: "For the current user request, use single_step for one atomic operation and multi_step for multiple distinct completion units. If omitted, Lite derives it from the number of supplied steps." },
 					steps: {
 						type: "array",
-						description: "Model-authored partial-order work graph. Use one item for single_step, two or more for multi_step. Split independent, separately completable workstreams into siblings when useful; do not mechanically split by count or type, and do not merge independent work just because it arrived together.",
+						description: "A FLAT top-level array of meaningful work units: one item for an atomic outcome, or a small set of broad, separately completable workstreams for extended work. Keep searches, retrieval, analysis, iteration and interim evidence capture inside each workstream; do not schedule every query, tool call, phase or checkpoint. Lite records only top-level work units. Nested step details and per-step operation fields are accepted for compatibility, normalized, and never scheduled separately. Omit depends_on for independent work.",
 						items: {
 							type: "object",
 							properties: {
 								step_id: { type: "string", description: "Stable unique identifier within this task." },
 								description: { type: "string", description: "Concrete action/outcome represented by this step." },
-								depends_on: { type: "array", items: { type: "string" }, description: "Only genuine prerequisites whose outputs are needed before this step can start. Empty means independent. Do not encode list order, serial tool execution or preferred scheduling." },
+								depends_on: { anyOf: [{ type: "array", items: { type: "string" } }, { type: "string", enum: [""] }, { type: "null" }], description: "Only genuine prerequisites belong here. Supply predecessor step IDs as strings; omit this field or use [] for independent work. A blank value is normalized to an empty list. Do not encode list order or the one-active-step scheduling rule." },
 								dependency_rationale: { type: "string", description: "Required when depends_on is non-empty. Explain which predecessor output or terminal outcome is needed before this step can begin." },
 								dependency_mode: { type: "string", enum: ["success", "terminal"], description: "success (default) requires all predecessors to be completed. terminal allows this step to start after every predecessor has completed, failed or blocked; use it for partial synthesis/aggregation that must account for unavailable inputs." },
-								focus_disposition: { type: "string", enum: ["retain", "summary", "reference"], description: "retain keeps detailed transcript; summary permits offload with a model-written concise handoff; reference permits offload when a durable output reference is sufficient." }
+							focus_disposition: { type: "string", enum: ["retain", "summary", "reference"], description: "retain keeps detailed transcript; summary permits offload with a model-written concise handoff; reference permits offload when a durable output reference is sufficient." },
+							operation: { type: "string", description: "Compatibility field; planner operation is supplied once at the top level and this per-step value is ignored." },
+							steps: { type: "array", items: { type: "object", additionalProperties: true }, description: "Compatibility field for procedural details nested under a workstream. Lite retains the top-level workstream as the schedulable step and counts nested details as normalization diagnostics." }
 							},
-							additionalProperties: false,
-							required: ["step_id", "description", "depends_on", "focus_disposition"]
+							additionalProperties: true,
+							required: ["step_id", "description"]
 						}
 					},
 					step_id: { type: "string", description: "Step identifier for step_update." },
-					status: { type: "string", enum: ["in_progress", "completed", "blocked", "failed"], description: "New step state." },
+					status: { type: "string", enum: ["in_progress", "completed", "blocked", "failed"], description: "Use completed, failed, or blocked to record the actual outcome of the active step. Lite normally sets in_progress automatically when saving a plan or activating the next ready step. Use in_progress only when Lite explicitly returns next_required_action=start_ready_step for a pending ready step." },
 					result_summary: { type: "string", description: "Required when completing a step whose focus_disposition is summary; may also summarize a partial or failed outcome for downstream steps." },
 					result_reference: { type: "string", description: "Required when completing a step whose focus_disposition is reference; use an actual durable artifact URI/path/identifier returned by a tool." },
 					confirm_serial_dependencies: { type: "boolean", description: "Set true only after reviewing a detected single-chain plan of three or more steps and confirming that every dependency edge is a genuine prerequisite or explicit user-mandated order, with dependency_rationale supplied for each dependent step. Otherwise revise the graph to expose independent sibling work." },
@@ -15177,7 +15465,7 @@ function MCPToolCatalogResolverToolDefinition() {
 		type: "function",
 		function: {
 			name: MCP_CATALOG_RESOLVER_NAME,
-			description: "Local KoboldAI Lite MCP catalog resolver. Use action=list for an inventory. The catalog is open-world: every tool advertised by every configured MCP provider remains eligible even if it has no category or explicit capability mapping. For an unavailable tool name, it checks exact names and historical aliases, then ranks actual provider-advertised alternatives using normalized name tokens, typo similarity, descriptions, schema fields, and optional capability metadata. For a natural-language capability request it can suggest tools without requiring a predefined category. Returned candidates include the real provider schema and are staged for the next generation; the model must adapt arguments to that schema. The resolver never invents aliases and never executes provider tools. For broader discovery across the complete backend catalog—including tools omitted from the normal prompt due to schema-size limits—use koboldcpp_tool_discover. If a known tool call has invalid arguments, Lite validates them against the cached JSON schema before execution and returns precise corrections. Failure responses include a structured reason object: inspect reason.retry_decision, reason.next_action, reason.target_tool, reason.retry_after_ms, and reason.argument_strategy before retrying. Never repeat the original call unchanged unless reason explicitly says it is safe. Missing schemas trigger bounded, read-only tools/list discovery across configured providers; the model does not need to infer internal provider IDs. Supply provider_hint only when deliberately restricting discovery. force_refresh=true bypasses lookup caches.",
+			description: "LOCAL CONTROL-PLANE TOOL DISCOVERY. This resolver only discovers provider-advertised tool names and schemas; it does not perform the user-requested operation. It may be called before an initial task plan exists and does not itself require or consume a task-plan step. After it returns the actual target tool schema, create the smallest appropriate plan for the user-requested work before invoking that target provider tool when Context Focus is enabled. Use action=list for an inventory. The catalog is open-world: every tool advertised by every configured MCP provider remains eligible even if it has no category or explicit capability mapping. For an unavailable tool name, it checks exact names and historical aliases, then ranks actual provider-advertised alternatives using normalized name tokens, typo similarity, descriptions, schema fields, and optional capability metadata. For a natural-language capability request it can suggest tools without requiring a predefined category. Returned candidates include the real provider schema and are staged for the next generation; the model must adapt arguments to that schema. The resolver never invents aliases and never executes provider tools. For broader discovery across the complete backend catalog—including tools omitted from the normal prompt due to schema-size limits—use koboldcpp_tool_discover. If a known tool call has invalid arguments, Lite validates them against the cached JSON schema before execution and returns precise corrections. Failure responses include a structured reason object: inspect reason.retry_decision, reason.next_action, reason.target_tool, reason.retry_after_ms, and reason.argument_strategy before retrying. Never repeat the original call unchanged unless reason explicitly says it is safe. Missing schemas trigger bounded, read-only tools/list discovery across configured providers; the model does not need to infer internal provider IDs. Supply provider_hint only when deliberately restricting discovery. force_refresh=true bypasses lookup caches.",
 			parameters: {
 				type: "object",
 				properties: {
@@ -16228,6 +16516,8 @@ function MCPToolCatalogStatus() {
 				});
 			}
 		} catch (_) { /* Preserve the raw tool result when it is not JSON. */ }
+		executionMetadata.tool_name = String(callresp.name || executionMetadata.tool_name || "");
+		executionMetadata.tool_call_id = String(callresp.tool_call_id || "");
 		try { await context_management_record_task_event("tool_result", callresp, executionMetadata); }
 		catch (error) { console.error("[ACM] Tool-result capture failed:", error); }
 
@@ -16377,11 +16667,19 @@ function MCPToolCatalogStatus() {
 		// When Context Focus is active, require the model-authored dependency graph
 		// before executing any provider action. This prevents untracked work from
 		// entering a workflow that may later be focused or resumed.
-		if (context_focus_get_config().mode !== "disabled" && callname !== MCP_CATALOG_RESOLVER_NAME) {
+		if (context_focus_get_config().mode !== "disabled" && !MCPToolIsPlanningControlPlaneCall(callname)) {
 			const activeTask = context_management_continuity_cache && Array.isArray(context_management_continuity_cache.tasks)
 				? context_management_continuity_cache.tasks.find(item => item && item.task_id === context_management_active_task_id) : null;
 			if (!activeTask || !activeTask.plan || !Array.isArray(activeTask.plan.steps)) {
-				callresp.content = JSON.stringify({ ok: false, status: "task_plan_required", operation_executed: false, instruction: "No task plan is recorded for this user request. First call " + MCP_CONTEXT_TASK_PLAN_TOOL_NAME + " with operation=plan, an explicit single_step or multi_step classification, concrete steps, and their dependencies. Then retry this provider call." });
+				callresp.content = JSON.stringify({
+					ok: false, status: "task_plan_required", operation_executed: false,
+					failure_stage: "pre_execution_plan_gate", received_tool_name: callname,
+					task_id: String(context_management_active_task_id || "") || null, plan_present: false,
+					planning_scope: "current_user_request_only",
+					required_plan_shape: { single_step: "One step for one atomic operation.", multi_step: "Only distinct, separately completable work units." },
+					next_required_action: "create_minimal_plan_for_current_request",
+					instruction: "No plan exists for this request. Make one concise call to " + MCP_CONTEXT_TASK_PLAN_TOOL_NAME + " with operation=plan. Do not narrate or repeat planning. After task_plan_recorded, follow next_required_action; do not create another plan."
+				});
 				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 				return;
 			}
@@ -16418,12 +16716,13 @@ function MCPToolCatalogStatus() {
 				const requestedTargetName = String(callargs.tool_name || callargs.query || callargs.capability || "").trim();
 				result = {
 					...result,
-					resolver_execution: { executed: true, operation: "mcp_catalog_resolution" },
+					resolver_execution: { executed: true, operation: "mcp_catalog_resolution", planning_class: "control_plane", task_plan_required: false },
+					task_planning: { required_for_this_call: false, reason: "control_plane_tool_schema_discovery", next_plan_scope: "the_user_requested_provider_operation" },
 					target_tool_execution: { executed: false, status: "not_invoked", requested_tool_name: requestedTargetName || null },
-					instruction: String(result.instruction || "") + " IMPORTANT: The catalog resolver itself executed successfully, but it did NOT execute the requested provider tool. Do not claim the target operation succeeded until a separate provider call returns its actual result."
+					instruction: String(result.instruction || "") + " IMPORTANT: The catalog resolver itself executed successfully, but it did NOT execute the requested provider tool. Catalog discovery is control-plane work and does not require a task plan. Before invoking the discovered target provider tool, create only the plan needed for the user's actual requested outcome when Context Focus is enabled. Do not claim the target operation succeeded until a separate provider call returns its actual result."
 				};
 				if (result && result.direct_display === true && typeof result.display_text === "string") {
-					callresp.content = JSON.stringify({ ok: result.ok, status: result.status, refreshed: result.refreshed, refresh_attempted: result.refresh_attempted === true, discovery_attempted: result.discovery_attempted === true, discovery_performed: result.discovery_performed === true, cache_persisted: result.cache_persisted, provider_results: (result.provider_results || []).map(item => ({ provider_id: item.provider_id, server_identity: item.server_identity, status: item.status, tool_count: item.tool_count, mcp_tools_list_attempted: item.mcp_tools_list_attempted === true })), provider_count: result.inventory.provider_count, tool_count: result.inventory.tool_count, disabled_tool_count: result.inventory.disabled_tool_count });
+					callresp.content = JSON.stringify({ ok: result.ok, status: result.status, refreshed: result.refreshed, refresh_attempted: result.refresh_attempted === true, discovery_attempted: result.discovery_attempted === true, discovery_performed: result.discovery_performed === true, cache_persisted: result.cache_persisted, task_planning: result.task_planning, resolver_execution: result.resolver_execution, provider_results: (result.provider_results || []).map(item => ({ provider_id: item.provider_id, server_identity: item.server_identity, status: item.status, tool_count: item.tool_count, mcp_tools_list_attempted: item.mcp_tools_list_attempted === true })), provider_count: result.inventory.provider_count, tool_count: result.inventory.tool_count, disabled_tool_count: result.inventory.disabled_tool_count });
 					MCPToolCallFinishDirect(toolcall_obj, callresp, result.display_text);
 					return;
 				}
