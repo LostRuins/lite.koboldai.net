@@ -8671,12 +8671,14 @@ Current version indicated by LITEVER below.
 		function unstashLatex(text, latexBlocks, render) {
 			for(let i=0;i<latexBlocks.length;++i)
 			{
-				let val = latexBlocks[i].value;
+				// Restore literal blocks outermost first, since later blocks can contain earlier keys.
+				const block = latexBlocks[render ? i : latexBlocks.length - 1 - i];
+				let val = block.value;
 				if(render)
 				{
 					val = replaceLatex(val);
 				}
-				text = literalReplace(text,latexBlocks[i].key,val);
+				text = literalReplace(text,block.key,val);
 			}
 			return text;
 		}
@@ -8686,12 +8688,12 @@ Current version indicated by LITEVER below.
 			let counter = 0;
 			text = text.replace(/``(.*?)``/gm, (match, code) => {
 				const key = `%%ILCODEXBLK${counter++}%%`;
-				codeBlocks.push({ key, value: match });
+				codeBlocks.push({ key, value: `<code>${escapeHTML(code)}</code>` });
 				return key;
 			});
 			text = text.replace(/`(.*?)`/gm, (match, code) => {
 				const key = `%%ILCODEXBLK${counter++}%%`;
-				codeBlocks.push({ key, value: match });
+				codeBlocks.push({ key, value: `<code>${code}</code>` });
 				return key;
 			});
 			return { "text":text, "blocks":codeBlocks };
@@ -8791,8 +8793,15 @@ Current version indicated by LITEVER below.
 			{
 				stashLatexRes = stashLatex(md);
 				md = stashLatexRes.text;
+				// Restore literal math before splitting code spans. A math match can hide
+				// the closing and opening backticks of two adjacent spans.
+				if(stashLatexRes.blocks.length)
+				{
+					md = md.replace(/``.*?``|`.*?`/g, span =>
+						span.includes("%%LATEXBLK") ? unstashLatex(span, stashLatexRes.blocks, false) : span);
+				}
 			}
-			let stashInlineCodeRes = stashCodeblocks(md);
+			const stashInlineCodeRes = stashCodeblocks(md);
 			md = stashInlineCodeRes.text;
 
 			md = md.replace(/^###### (.*?)\s*#*$/gm, "<h6>$1</h6>")
@@ -8858,15 +8867,6 @@ Current version indicated by LITEVER below.
 			//.replace(/  \n/g, "\n<br/>"); //this is the reddit behavior where spacespacenewline generates extra newline
 
 
-			//unstash inline code
-			if(stashInlineCodeRes!=null)
-			{
-				md = unstashCodeblocks(md,stashInlineCodeRes.blocks);
-			}
-			md = md.replace(/``(.*?)``/gm, (match, code) => {
-				return `<code>${escapeHTML(code).replace(/`/g, "`")}</code>`;})
-			.replace(/`(.*?)`/gm, "<code>$1</code>");
-
 			if(append_spcetg)
 			{
 				append_spcetg = false;
@@ -8889,7 +8889,7 @@ Current version indicated by LITEVER below.
 			}
 			md = md.replace(/<\/ul>\n/gm, "</ul>").replace(/<\/ol>\n/gm, "</ol>");
 			md = md.replace(/\\([`_~\*\+\-\.\^\\\<\>\(\)\[\]])/gm, "$1");
-			return md;
+			return unstashCodeblocks(md, stashInlineCodeRes.blocks);
 		};
 		//first stash all images/audio for faster performance
 		text = stash_image_placeholders(text,false);
