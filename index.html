@@ -4642,6 +4642,7 @@ Current version indicated by LITEVER below.
 		context_management_reserve_percent: 20,
 		context_management_show_summary: true,
 		context_management_summary_detail: "standard",
+		autonomous_continuation_repeat_threshold: 1, //identical non-tool final responses before autonomous continuation pauses; <=0 disables this guard
 		context_focus_mode: "disabled", //independent task-level context isolation; Kobold-owned persistence
 		context_focus_activation_threshold: 75,
 		context_focus_min_tasks: 3,
@@ -7547,6 +7548,8 @@ var context_management_request_capture_promise = Promise.resolve();
 var context_management_active_task_id = "";
 var context_management_last_request_capture = { task_id: "", text: "", at: 0, response_seen: false };
 var context_management_internal_resume_dispatch = false;
+var context_management_autonomous_continuation_timer = null;
+var context_management_autonomous_continuation_dispatching = false;
 var context_management_resume_dispatch_sessions = new Set();
 var context_management_resume_retry_timers = Object.create(null);
 var context_management_resume_retry_attempts = Object.create(null);
@@ -7637,8 +7640,13 @@ function context_management_parse_autonomous_budget(requestText) {
 	// Only infer autonomous execution from an explicit finite duration AND an
 	// explicit work/research verb. Ordinary requests containing dates or times
 	// must not be converted into autonomous jobs.
-	const durationPattern = /\b(?:for|over|during|spend(?:ing)?|work(?:ing)?|run(?:ning)?)\s+(?:the\s+next\s+)?(\d+(?:\.\d+)?|a\s+couple(?:\s+of)?|couple(?:\s+of)?|a\s+few|few|a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b/i;
-	const match = text.match(durationPattern);
+	const durationAmount = '(\\d+(?:\\.\\d+)?|a\\s+couple(?:\\s+of)?|couple(?:\\s+of)?|a\\s+few|few|a|an|one|two|three|four|five|six|seven|eight|nine|ten)';
+	const durationUnit = '(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)';
+	const durationPattern = new RegExp('\\b(?:for|over|during|spend(?:ing)?|work(?:ing)?|run(?:ning)?)\\s+(?:the\\s+next\\s+)?' + durationAmount + '\\s*' + durationUnit + '\\b', 'i');
+	// Also recognize labeled targets used in long-running research prompts, e.g.
+	// "Target active duration: 6 hours". The work-intent check below still applies.
+	const labeledDurationPattern = new RegExp('\\b(?:(?:target|requested|desired|planned)\\s+)?active\\s+duration\\s*[:=–-]?\\s*' + durationAmount + '\\s*' + durationUnit + '\\b', 'i');
+	const match = text.match(durationPattern) || text.match(labeledDurationPattern);
 	if (!match) return null;
 	const negativeIntent = /\b(?:no\s+need\s+to|not\s+necessary\s+to|do\s+not|don't|never|avoid)\s+(?:spend(?:ing)?|work(?:ing)?|run(?:ning)?|research\w*|investigat\w*|search\w*|dig(?:ging)?|look(?:ing)?|explor\w*|gather\w*|collect\w*|monitor\w*|track\w*|analy[sz]\w*|process\w*)\b/i;
 	if (negativeIntent.test(text)) return null;
@@ -7698,6 +7706,10 @@ function context_management_record_user_request(requestText) {
 	// Whitespace-only submissions are not tasks.
 	const request = String(requestText || "");
 	if (!request.trim()) return Promise.resolve(null);
+	if (context_management_autonomous_continuation_timer) {
+		clearTimeout(context_management_autonomous_continuation_timer);
+		context_management_autonomous_continuation_timer = null;
+	}
 	const sid = context_management_get_session_id();
 	const existingId = context_management_active_task_id;
 	const cached = context_management_continuity_cache && context_management_continuity_session_id === sid
@@ -7850,15 +7862,28 @@ function context_management_record_task_event(kind, content, metadata) {
 			}
 		}
 		task.events.push(event);
+		if ((String(kind) === "tool_call" || String(kind) === "tool_result") && task.execution && task.execution.mode === "autonomous") {
+			delete task.execution.last_final_response_hash;
+			delete task.execution.last_final_response_at;
+			task.execution.identical_final_response_count = 0;
+		}
 		if (String(kind) === "assistant_response" && event.metadata.turn_complete === true) {
-			const planSteps = task.plan && Array.isArray(task.plan.steps) ? task.plan.steps : [];
-			const unfinishedPlanWork = planSteps.some(step => step && ["pending", "in_progress"].includes(String(step.status || "pending")));
-			if (unfinishedPlanWork) {
-				task.task_state = "in_progress";
+			if (task.execution && task.execution.mode === "autonomous" && task.execution.status === "active") {
+				// A final model turn is not task completion for an explicitly
+				// time-bounded autonomous run. Lite decides whether to continue,
+				// pause for a real blocker, or finish when its budget expires.
+				task.task_state = "active_autonomous";
 				delete task.completed_at;
 			} else {
-				task.task_state = "completed";
-				task.completed_at = event.created_at;
+				const planSteps = task.plan && Array.isArray(task.plan.steps) ? task.plan.steps : [];
+				const unfinishedPlanWork = planSteps.some(step => step && ["pending", "in_progress"].includes(String(step.status || "pending")));
+				if (unfinishedPlanWork) {
+					task.task_state = "in_progress";
+					delete task.completed_at;
+				} else {
+					task.task_state = "completed";
+					task.completed_at = event.created_at;
+				}
 			}
 		} else if (String(kind) === "tool_call" || String(kind) === "tool_result") {
 			// A tool call/result is authoritative evidence that the request still has
@@ -7885,6 +7910,148 @@ function context_management_record_task_event(kind, content, metadata) {
 		console.error("[ACM] Could not persist task event " + kind + ":", error);
 		throw error;
 	});
+}
+
+function context_management_schedule_autonomous_continuation(responseText, delayMs = 1200) {
+	if (context_management_autonomous_continuation_timer) clearTimeout(context_management_autonomous_continuation_timer);
+	context_management_autonomous_continuation_timer = setTimeout(() => {
+		context_management_autonomous_continuation_timer = null;
+		void context_management_continue_autonomous_task(responseText);
+	}, Math.max(250, Number(delayMs) || 1200));
+}
+
+async function context_management_continue_autonomous_task(responseText) {
+	if (context_management_autonomous_continuation_dispatching) return false;
+	const sid = context_management_get_session_id();
+	let ledger;
+	try { ledger = await context_management_load_continuity_ledger(sid); }
+	catch (error) { console.error("[ACM] Autonomous continuation could not read the task ledger; preserving the task without guessing:", error); return false; }
+	const taskId = String(ledger.active_task_id || context_management_active_task_id || "");
+	const task = (Array.isArray(ledger.tasks) ? ledger.tasks : []).find(item => item && item.task_id === taskId);
+	if (!task || !task.execution || task.execution.mode !== "autonomous" || task.execution.status !== "active") return false;
+
+	const execution = task.execution;
+	let remaining = Number(execution.remaining_seconds);
+	if (!Number.isFinite(remaining)) remaining = Number(execution.requested_duration_seconds);
+	const activeSince = Date.parse(execution.active_started_at || execution.last_resumed_at || execution.started_at || "");
+	if (Number.isFinite(activeSince)) remaining -= Math.max(0, (Date.now() - activeSince) / 1000);
+	remaining = Math.max(0, Math.floor(remaining));
+	const response = String(responseText || "").trim();
+	const completeMarker = /\[(?:AUTONOMOUS_TASK_COMPLETE|TASK_OBJECTIVE_COMPLETE)\]/i.test(response);
+	const blockedMarker = /\[(?:AUTONOMOUS_TASK_BLOCKED|HUMAN_INPUT_REQUIRED)\]/i.test(response);
+	const explicitHumanBlocker = /\b(?:waiting for|need(?:s)?|require(?:s)?)\s+(?:your\s+)?(?:explicit\s+)?(?:approval|authorization|consent|confirmation)\b|\b(?:provide|enter|supply)\s+(?:your\s+)?(?:api\s*key|password|credentials|access token|secret)\b/i.test(response);
+
+	if (remaining <= 0 || completeMarker || blockedMarker || explicitHumanBlocker) {
+		await context_management_queue_continuity_update(sid, async mutableLedger => {
+			const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
+			if (!liveTask || !liveTask.execution || liveTask.execution.mode !== "autonomous") return;
+			const liveExecution = liveTask.execution;
+			liveExecution.remaining_seconds = remaining;
+			liveExecution.active_started_at = "";
+			liveExecution.paused_at = new Date().toISOString();
+			if (remaining <= 0 || completeMarker) {
+				liveExecution.status = "completed";
+				liveTask.task_state = "completed";
+				liveTask.completed_at = new Date().toISOString();
+				liveExecution.completion_reason = remaining <= 0 ? "requested_active_duration_elapsed" : "model_reported_objective_complete";
+			} else {
+				liveExecution.status = "waiting_for_user";
+				liveTask.task_state = "waiting_for_user";
+				liveExecution.block_reason = blockedMarker ? "model_reported_human_input_required" : "explicit_approval_or_credential_required";
+			}
+			liveTask.updated_at = new Date().toISOString();
+		});
+		console.info("[ACM] Autonomous task continuation stopped:", remaining <= 0 ? "active duration elapsed" : completeMarker ? "objective marked complete" : "genuine human input/authorization requested");
+		return true;
+	}
+
+	// Do not interrupt generation, provider calls, compaction, or text the user
+	// has already typed. Recheck rather than sending a competing request.
+	const input = document.getElementById("input_text");
+	const userDraftPresent = !!(input && String(input.value || "").trim());
+	const appBusy = !!(pending_response_id && pending_response_id !== "") || !!poll_in_progress ||
+		!!context_management_maintenance_in_progress || !!context_management_pending ||
+		!!context_management_resume_required || !!(context_management_resume_dispatch_sessions && context_management_resume_dispatch_sessions.has(sid)) ||
+		!!context_management_autonomous_continuation_dispatching;
+	if (userDraftPresent || appBusy) {
+		context_management_schedule_autonomous_continuation(response, 2500);
+		return false;
+	}
+
+	let responseHash = "";
+	try { responseHash = await context_management_sha256(response); }
+	catch (_) {
+		let hash = 2166136261;
+		for (let index = 0; index < response.length; index++) { hash ^= response.charCodeAt(index); hash = Math.imul(hash, 16777619); }
+		responseHash = (hash >>> 0).toString(16);
+	}
+	const repeatThresholdValue = Number(localsettings && localsettings.autonomous_continuation_repeat_threshold);
+	const repeatThreshold = Number.isFinite(repeatThresholdValue) ? Math.floor(repeatThresholdValue) : 1;
+	const sameFinalResponse = !!execution.last_final_response_hash && execution.last_final_response_hash === responseHash;
+	const repeatedResponseCount = repeatThreshold > 0 && sameFinalResponse ? Math.max(0, Math.floor(Number(execution.identical_final_response_count) || 0)) + 1 : 0;
+	if (sameFinalResponse && repeatThreshold > 0 && repeatedResponseCount >= repeatThreshold) {
+		await context_management_queue_continuity_update(sid, async mutableLedger => {
+			const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
+			if (!liveTask || !liveTask.execution || liveTask.execution.mode !== "autonomous" || mutableLedger.active_task_id !== taskId) return;
+			liveTask.execution.identical_final_response_count = repeatedResponseCount;
+			liveTask.execution.status = "stalled";
+			liveTask.execution.active_started_at = "";
+			liveTask.execution.paused_at = new Date().toISOString();
+			liveTask.execution.block_reason = "identical_final_response_repeated_without_intervening_tool_execution";
+			liveTask.task_state = "stalled";
+			liveTask.updated_at = new Date().toISOString();
+		});
+		console.warn("[ACM] Autonomous continuation paused after the configured number of identical final responses without intervening tool execution. The task ledger and transcript were preserved.");
+		return false;
+	}
+
+	let continuationReceiptWritten = false;
+	await context_management_queue_continuity_update(sid, async mutableLedger => {
+		const liveTask = (Array.isArray(mutableLedger.tasks) ? mutableLedger.tasks : []).find(item => item && item.task_id === taskId);
+		if (!liveTask || !liveTask.execution || liveTask.execution.mode !== "autonomous" || liveTask.execution.status !== "active" || mutableLedger.active_task_id !== taskId) return;
+		liveTask.execution.last_final_response_hash = responseHash;
+		liveTask.execution.last_final_response_at = new Date().toISOString();
+		liveTask.execution.identical_final_response_count = repeatedResponseCount;
+		liveTask.updated_at = new Date().toISOString();
+		continuationReceiptWritten = true;
+	});
+	// A user may have submitted a new request while the ledger update was queued.
+	// Never dispatch a continuation for a task that is no longer active.
+	if (!continuationReceiptWritten || context_management_active_task_id !== taskId) return false;
+
+	const originalRequest = context_management_get_task_request(task);
+	let prompt = "LITE AUTONOMOUS CONTINUATION — continue the same existing user task; this is not a new task.\n" +
+		"Remaining active-work budget: " + context_management_format_duration(remaining) + ".\n" +
+		"The previous assistant turn was a progress/status response, not proof that the requested work is complete. Take the next concrete useful action now and continue the investigation; do not merely announce another phase and stop.\n" +
+		"Use the actual registered tool inventory and schemas. If an argument is malformed or the schema has drifted, preserve valid supplied values, normalize obvious aliases/types, derive descriptive values from the original request and actual tool results, and retry the same capability. Do not ask the user for IDs, titles, labels, or objectives that can be derived. Do not repeat discovery unless the tool name/schema is genuinely unavailable.\n" +
+		"The Lite task-plan overlay is optional and never gates tools. For substantial multi-workstream work, it is recommended to create one concise plan using koboldai_internal_context_task_plan when that tool is exposed and no plan exists; do not delay substantive work to plan, and do not recreate an existing plan.\n" +
+		"Continue until the active-work budget expires, the objective is demonstrably complete, or a genuine external dependency requires human input. If fully complete, end with [AUTONOMOUS_TASK_COMPLETE]. If genuinely blocked by a decision, approval, credential, or other information only the user can supply, explain the precise blocker and end with [AUTONOMOUS_TASK_BLOCKED]. Do not use either marker for ordinary tool/schema errors.\n";
+	if (originalRequest) prompt += "\nExact original user request (authoritative scope):\n" + originalRequest;
+	const planInstruction = context_focus_build_task_plan_resume_instruction(task);
+	if (planInstruction) prompt += "\n\nExisting plan state:\n" + planInstruction;
+
+	if (context_management_active_task_id !== taskId) return false;
+	const latestInput = document.getElementById("input_text");
+	if ((latestInput && String(latestInput.value || "").trim()) || (pending_response_id && pending_response_id !== "") || poll_in_progress || context_management_maintenance_in_progress || context_management_pending || context_management_resume_required || (context_management_resume_dispatch_sessions && context_management_resume_dispatch_sessions.has(sid))) {
+		context_management_schedule_autonomous_continuation(response, 2500);
+		return false;
+	}
+	context_management_autonomous_continuation_dispatching = true;
+	try {
+		context_management_turn_continuation = true;
+		context_management_internal_resume_dispatch = true;
+		const submission = submit_generation(prompt);
+		await Promise.resolve(submission);
+		console.info("[ACM] Continuing autonomous task", { task_id: taskId, remaining_seconds: remaining, plan_present: !!task.plan });
+		return true;
+	} catch (error) {
+		console.error("[ACM] Autonomous continuation dispatch failed; task state remains recoverable:", error);
+		context_management_schedule_autonomous_continuation(response, 10000);
+		return false;
+	} finally {
+		context_management_internal_resume_dispatch = false;
+		context_management_autonomous_continuation_dispatching = false;
+	}
 }
 
 async function context_management_get_continuity_ledger(sessionId) {
@@ -8716,10 +8883,105 @@ function context_focus_normalize_legacy_dependency_declarations(args) {
 	return { args: normalized, diagnostics, error: null };
 }
 
+function context_focus_repair_model_plan_shape(args, task, pendingRequest, operation) {
+	const source = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+	const normalized = Object.assign({}, source);
+	const changes = [];
+	if (!normalized.operation) {
+		const alias = String(normalized.action || normalized.mode || "").toLowerCase();
+		if (["create", "create_plan", "initial_plan", "initial"].includes(alias)) normalized.operation = "plan";
+		else if (["update", "progress", "complete", "complete_step", "record_outcome"].includes(alias)) normalized.operation = "step_update";
+		else if (["update_plan", "modify_plan", "edit_plan"].includes(alias)) normalized.operation = "revise_plan";
+		if (normalized.operation) changes.push("operation_alias_normalized");
+	}
+	if (!normalized.objective) {
+		const candidate = normalized.goal || normalized.research_objective || normalized.task_objective || normalized.request;
+		if (typeof candidate === "string" && candidate.trim()) { normalized.objective = candidate.trim(); changes.push("objective_alias_normalized"); }
+	}
+	if (!Array.isArray(normalized.steps)) {
+		const candidate = normalized.workstreams || normalized.subtasks || normalized.phases || normalized.tasks || normalized.work_units || normalized.plan_steps;
+		if (Array.isArray(candidate)) { normalized.steps = candidate; changes.push("steps_alias_normalized"); }
+		else if (candidate && typeof candidate === "object") { normalized.steps = Object.entries(candidate).map(([key, value]) => value && typeof value === "object" ? Object.assign({ step_id: key }, value) : { step_id: key, description: String(value || key) }); changes.push("steps_object_normalized"); }
+	}
+	if (Array.isArray(normalized.steps)) {
+		const flattened = [];
+		const usedIds = new Set();
+		const slug = value => String(value || "step").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").trim() || "step";
+		const addStep = (raw, index, parentDescription = "") => {
+			if (typeof raw === "string") raw = { description: raw };
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+			const description = String(raw.description || raw.task || raw.work || raw.goal || raw.summary || raw.title || raw.name || raw.action || "").trim();
+			const children = raw.steps || raw.substeps || raw.work_items;
+			if (Array.isArray(children)) {
+				const prefix = description ? (parentDescription ? parentDescription + " — " + description : description) : parentDescription;
+				children.forEach(child => addStep(child, flattened.length, prefix));
+				changes.push("nested_steps_flattened");
+				return;
+			}
+			const fullDescription = [parentDescription, description].filter(Boolean).join(" — ");
+			if (!fullDescription) return;
+			let stepId = String(raw.step_id || raw.stepId || raw.id || raw.key || raw.slug || "").trim();
+			if (!stepId) { stepId = "step_" + String(index + 1).padStart(2, "0") + "_" + slug(description); changes.push("step_id_derived"); }
+			let baseId = stepId, suffix = 2;
+			while (usedIds.has(stepId)) stepId = baseId + "_" + suffix++;
+			if (stepId !== baseId) changes.push("duplicate_step_id_disambiguated");
+			usedIds.add(stepId);
+			let dependencies = raw.depends_on;
+			if (dependencies == null) dependencies = raw.dependsOn || raw.prerequisites || raw.predecessors || raw.after || raw.dependencies;
+			if (dependencies == null || dependencies === "" || (typeof dependencies === "string" && /^(?:none|independent|n\/?a|no dependencies)$/i.test(dependencies.trim()))) dependencies = [];
+			if (!Array.isArray(dependencies)) dependencies = typeof dependencies === "string" && /[,;]/.test(dependencies) ? dependencies.split(/[,;]/) : [dependencies];
+			dependencies = dependencies.map(dep => dep && typeof dep === "object" ? (dep.step_id || dep.predecessor_step_id || dep.id || dep.name || "") : dep).map(dep => String(dep || "").trim()).filter(Boolean);
+			const step = Object.assign({}, raw, { step_id: stepId, description: fullDescription, depends_on: dependencies });
+			delete step.steps; delete step.substeps; delete step.work_items;
+			if (raw.operation !== undefined) changes.push("step_operation_ignored");
+			flattened.push(step);
+		};
+		normalized.steps.forEach(step => addStep(step, flattened.length));
+		// Models may use step_1_..., step-1-..., or omit leading zeroes when
+		// referring to an ID that Lite generated as step_01_.... Resolve only
+		// unambiguous spelling variants; retain unknown dependencies for the
+		// normal validator rather than guessing their meaning.
+		const canonicalStepId = value => String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^step_0*(\d+)_/, "step_$1_").replace(/^_+|_+$/g, "");
+		const stepIdAliases = new Map();
+		for (const step of flattened) {
+			const canonical = canonicalStepId(step.step_id);
+			if (canonical && !stepIdAliases.has(canonical)) stepIdAliases.set(canonical, step.step_id);
+		}
+		for (const step of flattened) {
+			step.depends_on = step.depends_on.map(dependency => {
+				const canonical = canonicalStepId(dependency);
+				const resolved = stepIdAliases.get(canonical);
+				if (resolved && resolved !== dependency) { changes.push("dependency_step_id_spelling_normalized"); return resolved; }
+				return dependency;
+			});
+		}
+		if (flattened.length !== normalized.steps.length || flattened.some((step, index) => step !== normalized.steps[index])) changes.push("step_list_sanitized");
+		normalized.steps = flattened;
+	}
+	if (normalized.plan && typeof normalized.plan === "object" && !Array.isArray(normalized.plan)) {
+		for (const key of ["objective", "steps", "dependencies", "plan_id"]) if (normalized[key] === undefined && normalized.plan[key] !== undefined) { normalized[key] = normalized.plan[key]; changes.push("nested_plan_" + key + "_promoted"); }
+	}
+	if (normalized.plan_id == null && (normalized.planId || normalized.task_plan_id)) { normalized.plan_id = normalized.planId || normalized.task_plan_id; changes.push("plan_id_alias_normalized"); }
+	if (normalized.step_id == null && (normalized.stepId || normalized.active_step_id || normalized.id)) { normalized.step_id = normalized.stepId || normalized.active_step_id || normalized.id; changes.push("step_id_alias_normalized"); }
+	if (normalized.result_summary == null && (normalized.summary || normalized.result || normalized.notes)) { normalized.result_summary = normalized.summary || normalized.result || normalized.notes; changes.push("result_summary_alias_normalized"); }
+	if (normalized.result_reference == null && (normalized.reference || normalized.evidence_ref || normalized.artifact_ref)) { normalized.result_reference = normalized.reference || normalized.evidence_ref || normalized.artifact_ref; changes.push("result_reference_alias_normalized"); }
+	if (normalized.reason == null && (normalized.block_reason || normalized.error || normalized.message)) { normalized.reason = normalized.block_reason || normalized.error || normalized.message; changes.push("reason_alias_normalized"); }
+	if (normalized.status == null && normalized.outcome != null) { normalized.status = normalized.outcome; changes.push("status_alias_normalized"); }
+	if (typeof normalized.status === "string") {
+		const status = normalized.status.toLowerCase().trim();
+		const statusAliases = { done: "completed", complete: "completed", success: "completed", succeeded: "completed", error: "failed", failure: "failed", blocked_by_dependency: "blocked", waiting: "blocked" };
+		if (statusAliases[status]) { normalized.status = statusAliases[status]; changes.push("status_value_normalized"); }
+	}
+	const exactRequest = String(pendingRequest || context_management_get_task_request(task) || "").trim();
+	if (!normalized.objective && operation === "plan" && exactRequest) { normalized.objective = exactRequest; changes.push("objective_filled_from_captured_request"); }
+	return { args: normalized, changes };
+}
+
 function context_focus_normalize_model_plan_arguments(args, task, pendingRequest, operation) {
-	const compatibility = context_focus_normalize_legacy_dependency_declarations(args);
+	const repaired = context_focus_repair_model_plan_shape(args, task, pendingRequest, operation);
+	const compatibility = context_focus_normalize_legacy_dependency_declarations(repaired.args);
 	const normalized = compatibility.args;
-	const diagnostics = { objective_source: "model", execution_mode_source: "model", changes: [], dependency_compatibility: compatibility.diagnostics, dependency_error: compatibility.error || null };
+	const diagnostics = { objective_source: "model", execution_mode_source: "model", changes: repaired.changes.slice(), dependency_compatibility: compatibility.diagnostics, dependency_error: compatibility.error || null };
 	if (operation === "plan" && !String(normalized.objective || "").trim()) {
 		const exactRequest = String(pendingRequest || context_management_get_task_request(task) || "").trim();
 		if (exactRequest) {
@@ -8756,10 +9018,14 @@ function context_focus_normalize_model_plan_arguments(args, task, pendingRequest
 }
 
 async function context_focus_execute_task_plan(args) {
-	const suppliedOperation = String(args && args.operation || "").trim();
-	const suppliedPlanId = String(args && args.plan_id || "").trim();
-	const inferredOperation = suppliedOperation || (suppliedPlanId && (args.status || args.outcome) ? "step_update" : (suppliedPlanId && Array.isArray(args.steps) ? "revise_plan" : "plan"));
+	const suppliedPlanId = String(args && (args.plan_id || args.planId || args.task_plan_id) || "").trim();
+	const suppliedOperation = String(args && (args.operation || args.action || args.mode) || "").trim().toLowerCase();
+	const operationAliases = { create: "plan", create_plan: "plan", initial_plan: "plan", initial: "plan", update: "step_update", progress: "step_update", complete: "step_update", complete_step: "step_update", record_outcome: "step_update", update_plan: "revise_plan", modify_plan: "revise_plan", edit_plan: "revise_plan" };
+	const canonicalOperation = operationAliases[suppliedOperation] || suppliedOperation;
+	const suppliedStatus = String(args && (args.status || args.outcome) || "").toLowerCase().trim();
+	const inferredOperation = canonicalOperation || (suppliedPlanId && (suppliedStatus || args.result_summary || args.result_reference) ? "step_update" : (suppliedPlanId && (Array.isArray(args.steps) || args.workstreams || args.subtasks || args.phases) ? "revise_plan" : "plan"));
 	const operation = inferredOperation;
+	args = context_focus_repair_model_plan_shape(args, null, "", operation).args;
 	// The plan is an optional coordination overlay. A missing operation is
 	// inferred from the shape: objective+steps creates; plan_id+status records
 	// the active step outcome; plan_id+steps revises pending work.
@@ -15150,6 +15416,133 @@ function MCPToolCatalogValidateToolArguments(tool, args) {
 	return { valid: issues.length === 0, issues, schema };
 }
 
+function MCPToolCatalogHumanizeIdentifier(value) {
+	return String(value || "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[._-]+/g, " ").replace(/\s+/g, " ").trim()
+		.split(" ").filter(Boolean).map(word => word.length <= 3 ? word.toUpperCase() : word[0].toUpperCase() + word.slice(1)).join(" ");
+}
+
+function MCPToolCatalogSchemaValueType(schema) {
+	if (!schema || typeof schema !== "object") return "";
+	if (typeof schema.type === "string") return schema.type;
+	if (Array.isArray(schema.type)) return schema.type.find(type => type !== "null") || schema.type[0] || "";
+	if (Array.isArray(schema.anyOf)) {
+		const option = schema.anyOf.find(item => item && item.type && item.type !== "null") || schema.anyOf[0];
+		return option && option.type ? (Array.isArray(option.type) ? option.type.find(type => type !== "null") || option.type[0] : option.type) : "";
+	}
+	return "";
+}
+
+function MCPToolCatalogCoerceArgumentValue(value, schema, keyName) {
+	const type = MCPToolCatalogSchemaValueType(schema);
+	if (type === "string" && typeof value !== "string") {
+		if (value == null) return value;
+		if (typeof value === "object") return JSON.stringify(value);
+		return String(value);
+	}
+	if ((type === "number" || type === "integer") && typeof value === "string" && value.trim() && /^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(value.trim())) {
+		const number = Number(value);
+		return type === "integer" ? (Number.isInteger(number) ? number : value) : number;
+	}
+	if (type === "boolean" && typeof value === "string") {
+		if (/^(?:true|yes|1|on)$/i.test(value.trim())) return true;
+		if (/^(?:false|no|0|off)$/i.test(value.trim())) return false;
+	}
+	if (type === "object" && typeof value === "string") {
+		try { const parsed = JSON.parse(value); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed; } catch (_) {}
+	}
+	if (type === "array" && !Array.isArray(value)) {
+		if (typeof value === "string") {
+			try { const parsed = JSON.parse(value); if (Array.isArray(parsed)) return parsed; } catch (_) {}
+			if (keyName === "depends_on" || keyName === "predecessor_step_ids") return value.split(/[;,]/).map(item => item.trim()).filter(Boolean);
+		}
+		return [value];
+	}
+	if (type === "string" && Array.isArray(schema && schema.enum) && typeof value === "string") {
+		const exact = schema.enum.find(item => String(item).toLowerCase() === value.trim().toLowerCase());
+		if (exact !== undefined) return exact;
+	}
+	return value;
+}
+
+function MCPToolCatalogNormalizeArgumentObject(value, schema, toolName, path, changes, depth) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+	const output = Object.assign({}, value);
+	const properties = schema && schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+	const aliases = {
+		project_id: ["project", "projectId", "id", "slug"], title: ["project_title", "project_name", "name", "label"],
+		objective: ["goal", "research_objective", "request", "prompt", "research_question"],
+		query: ["research_question", "question", "topic", "search_query"], research_question: ["query", "question", "topic"],
+		content: ["text", "body", "markdown", "document_text"], text: ["content", "body", "markdown"],
+		url: ["uri", "source_url", "link"], uri: ["url", "source_url", "link"],
+		evidence_refs: ["source_refs", "evidence", "sources"], source_refs: ["evidence_refs", "sources"],
+		findings: ["results", "conclusions"], summaries: ["summary_records"],
+		unresolved_questions: ["open_questions", "questions"], source_key: ["idempotency_key"],
+		node_type: ["type", "kind"], status: ["outcome", "result_status"], depends_on: ["dependsOn", "prerequisites", "predecessors", "after"],
+		step_id: ["stepId", "id", "key"], description: ["task", "work", "goal", "summary", "action", "name"]
+	};
+	for (const [key, propertySchema] of Object.entries(properties)) {
+		let present = Object.prototype.hasOwnProperty.call(output, key) && output[key] !== undefined && output[key] !== null && !(typeof output[key] === "string" && !output[key].trim());
+		if (!present) {
+			const candidates = aliases[key] || [];
+			const alias = candidates.find(candidate => Object.prototype.hasOwnProperty.call(output, candidate) && output[candidate] !== undefined && output[candidate] !== null && !(typeof output[candidate] === "string" && !output[candidate].trim()));
+			if (alias) {
+				output[key] = output[alias];
+				present = true;
+				changes.push(path + key + "_from_" + alias);
+			}
+		}
+		if (!present && Object.prototype.hasOwnProperty.call(propertySchema || {}, "default")) {
+			output[key] = MCPToolCatalogClone(propertySchema.default);
+			present = true;
+			changes.push(path + key + "_from_schema_default");
+		}
+		// A project ID is already a reliable source for a human-readable title;
+		// this specifically repairs the observed ContextVault create-project call.
+		if (!present && key === "title" && /(?:^|\.)context_(?:create|new)_project$/i.test(toolName) && output.project_id) {
+			const derived = MCPToolCatalogHumanizeIdentifier(output.project_id);
+			if (derived) { output.title = derived; present = true; changes.push(path + "title_derived_from_project_id"); }
+		}
+		if (!present) continue;
+		output[key] = MCPToolCatalogCoerceArgumentValue(output[key], propertySchema, key);
+		const childType = MCPToolCatalogSchemaValueType(propertySchema);
+		if (childType === "object" && output[key] && typeof output[key] === "object" && !Array.isArray(output[key])) {
+			output[key] = MCPToolCatalogNormalizeArgumentObject(output[key], propertySchema, toolName, path + key + ".", changes, depth + 1);
+		} else if (childType === "array" && Array.isArray(output[key]) && propertySchema.items && MCPToolCatalogSchemaValueType(propertySchema.items) === "object") {
+			output[key] = output[key].map(item => MCPToolCatalogNormalizeArgumentObject(item, propertySchema.items, toolName, path + key + "[].", changes, depth + 1));
+		} else if (childType === "array" && Array.isArray(output[key]) && propertySchema.items && MCPToolCatalogSchemaValueType(propertySchema.items) === "string") {
+			output[key] = output[key].map(item => {
+				if (item && typeof item === "object" && !Array.isArray(item)) {
+					const extracted = item.step_id || item.predecessor_step_id || item.id || item.name;
+					if (extracted != null) { changes.push(path + key + "_object_item_to_identifier"); return String(extracted); }
+				}
+				return item;
+			});
+		}
+	}
+	if (schema && schema.additionalProperties === false) {
+		for (const key of Object.keys(output)) if (!Object.prototype.hasOwnProperty.call(properties, key)) { delete output[key]; changes.push(path + key + "_unsupported_field_removed"); }
+	}
+	return output;
+}
+
+function MCPToolCatalogNormalizeToolArguments(tool, args, toolName) {
+	const schema = MCPToolCatalogGetToolInputSchema(tool);
+	const changes = [];
+	let normalized = args;
+	if (typeof normalized === "string") {
+		try { normalized = JSON.parse(normalized); changes.push("arguments_json_string_decoded"); } catch (_) {}
+	}
+	if ((!normalized || typeof normalized !== "object" || Array.isArray(normalized)) && schema && schema.type === "object") {
+		if (normalized == null) normalized = {};
+	}
+	if (normalized && typeof normalized === "object" && !Array.isArray(normalized)) {
+		normalized = MCPToolCatalogNormalizeArgumentObject(normalized, schema, String(toolName || tool && tool.function && tool.function.name || ""), "arguments.", changes, 0);
+	}
+	const validation = MCPToolCatalogValidateToolArguments(tool, normalized);
+	validation.normalization = { attempted: true, changes, changed: changes.length > 0, repaired_arguments: normalized };
+	return { args: normalized, validation, changes };
+}
+
 function MCPToolCatalogArgumentErrorResponse(toolName, validation) {
 	const issues = Array.isArray(validation && validation.issues) ? validation.issues : [];
 	const schema = validation && validation.schema ? validation.schema : { type: "object", properties: {} };
@@ -15162,6 +15555,7 @@ function MCPToolCatalogArgumentErrorResponse(toolName, validation) {
 		execution: { status: "not_executed", provider_call_made: false, provider_result_received: false },
 		issues,
 		argument_schema: schema,
+		argument_normalization: validation && validation.normalization ? validation.normalization : { attempted: false, changes: [], changed: false },
 		reason: {
 			code: "arguments_do_not_match_advertised_schema",
 			explanation: "Lite rejected the arguments locally before contacting the provider. The tool name is valid, but one or more supplied fields violate its advertised input schema.",
@@ -15169,12 +15563,12 @@ function MCPToolCatalogArgumentErrorResponse(toolName, validation) {
 			retry_after_ms: 0,
 			next_action: "invoke_same_tool_with_corrected_arguments",
 			target_tool: String(toolName || ""),
-			argument_strategy: "Preserve valid values, correct only the reported paths, include all schema-required fields, and remove fields prohibited by the schema.",
+			argument_strategy: "Start from argument_normalization.repaired_arguments. Preserve every valid value; use advertised aliases/defaults and actual request/tool-result context to repair obvious omissions or type drift. Derive descriptive titles/labels from an already supplied ID when unambiguous. Do not ask the user for values already present or safely derivable. Do not invent credentials, approvals, IDs, URLs, or evidence references.",
 			reuse_original_arguments_unchanged: false,
 			corrections_required: issues,
 			do_not_repeat_catalog_discovery: true
 		},
-		instruction: "The tool was not executed. Use reason.next_action and reason.corrections_required: correct the listed argument paths against argument_schema, then make a NEW call to the SAME tool name. Do not repeat catalog discovery and do not claim success."
+		instruction: "The tool was not executed. Inspect argument_normalization.repaired_arguments and the advertised schema. Make a best-effort correction using values already present in the request, prior tool results, aliases, and schema defaults; then make a NEW call to the SAME tool. Ask the user only when a required value is genuinely unavailable and cannot safely be derived. Do not repeat catalog discovery and do not claim success."
 	};
 }
 
@@ -15546,7 +15940,7 @@ function MCPContextTaskPlanToolDefinition() {
 		type: "function",
 		function: {
 			name: MCP_CONTEXT_TASK_PLAN_TOOL_NAME,
-			description: "OPTIONAL LITE TASK MAP. This is a coordination overlay, not a prerequisite or permission gate; all normal MCP tools remain callable before and after a plan is created. Create once with {objective, steps:[{step_id, description, depends_on?:[]}]}. Use a small flat graph of meaningful work units; depends_on contains predecessor step IDs only. Lite returns plan_id and activates one ready step. Lite automatically attaches that plan_id and active-step association to internal tool-call/result records; never add plan_id, step_id, or other tracking fields to provider tool arguments. To record the outcome of the current active step, call with {plan_id, status:'completed'|'failed'|'blocked', result_summary?, result_reference?, reason?}; Lite resolves the active step from plan_id, so step_id is normally unnecessary. To revise pending work, send plan_id with the revised steps. To record the active step, send plan_id with status and an optional result summary/reference. Lite infers the action from the fields. No need to call this tool before provider operations.",
+			description: "OPTIONAL LITE TASK MAP. Discoverable coordination overlay, never a prerequisite, permission gate, or precondition for provider tools. For substantial, extended, or multi-workstream requests, one concise initial plan is recommended because it gives Lite a durable objective, meaningful work units, and explicit dependencies for progress tracking and completed-step Context Focus. Skip it for ordinary or atomic requests. It may be created before or after the first substantive tool call; never delay useful work to plan. Create once with {objective, steps:[{step_id, description, depends_on?:[]}]}. Use a small flat graph; independent steps omit depends_on or use []; dependent steps name only predecessor step IDs. Lite returns plan_id and activates one ready step. Lite automatically attaches plan_id and an unambiguous active-step association to internal tool-call/result records; never add tracking fields to provider arguments. Record an active-step outcome with {plan_id, status:'completed'|'failed'|'blocked', result_summary?, result_reference?, reason?}; Lite resolves the active step. Revise pending work using plan_id and revised steps. A plan remains optional when Context Focus is disabled; that setting controls completed-step offloading, not the availability of plan tracking. Do not repeatedly recreate or narrate plans. Continue substantive work immediately after creating or updating one.",
 			parameters: {
 				type: "object",
 				properties: {
@@ -16145,10 +16539,13 @@ function MCPToolCatalogStatus() {
 			const name = schema && schema.function && schema.function.name;
 			if (name && !names.has(name)) { allowedtools.push(schema); names.add(name); }
 		}
-		// The task planner is a Lite-local orchestration tool. It remains available
-		// without ContextVault and without any provider catalog.
-		if (typeof context_focus_get_config === "function" && context_focus_get_config().mode !== "disabled" && !names.has(MCP_CONTEXT_TASK_PLAN_TOOL_NAME)) {
+		// The task planner is a Lite-local, discoverable coordination overlay.
+		// It remains available when Context Focus offloading is disabled; an
+		// An explicit per-tool user disable setting is still respected.
+		const planToolDisabled = Array.isArray(localsettings.disabled_mcp_tools) && localsettings.disabled_mcp_tools.includes(MCP_CONTEXT_TASK_PLAN_TOOL_NAME);
+		if (!planToolDisabled && !names.has(MCP_CONTEXT_TASK_PLAN_TOOL_NAME)) {
 			allowedtools.push(MCPContextTaskPlanToolDefinition());
+			names.add(MCP_CONTEXT_TASK_PLAN_TOOL_NAME);
 		}
 		// Expose resolver and source-retrieval orchestration even for an empty
 		// first-run catalog. Both use the current provider catalog and live schemas.
@@ -16170,7 +16567,7 @@ function MCPToolCatalogStatus() {
 	}
 	function MCPToolIsAllowed(toolName)
 	{
-		if (toolName === MCP_CONTEXT_TASK_PLAN_TOOL_NAME) return typeof context_focus_get_config === "function" && context_focus_get_config().mode !== "disabled";
+		if (toolName === MCP_CONTEXT_TASK_PLAN_TOOL_NAME) return !(Array.isArray(localsettings.disabled_mcp_tools) && localsettings.disabled_mcp_tools.includes(toolName));
 		if (toolName === MCP_CATALOG_RESOLVER_NAME || toolName === MCP_SOURCE_RETRIEVE_NAME || toolName === MCP_SOURCE_RETRIEVE_LEGACY_NAME) return MCPToolCatalogCanResolveCatalog();
 		const providers = MCPToolCatalogCurrentProviders();
 		if (!toolName || !providers || Object.keys(providers).length === 0) return false;
@@ -16888,11 +17285,16 @@ function MCPToolCatalogStatus() {
 		// Preserve the existing explicit/automatic approval policy.
 		let call_allowed = MCPToolIsAllowed(callname);
 		if (call_allowed && route && route.tool) {
-			const argumentValidation = MCPToolCatalogValidateToolArguments(route.tool, callargs);
-			if (!argumentValidation.valid) {
-				callresp.content = JSON.stringify(MCPToolCatalogArgumentErrorResponse(callname, argumentValidation));
+			const normalizedCall = MCPToolCatalogNormalizeToolArguments(route.tool, callargs, callname);
+			callargs = normalizedCall.args;
+			if (!normalizedCall.validation.valid) {
+				callresp.content = JSON.stringify(MCPToolCatalogArgumentErrorResponse(callname, normalizedCall.validation));
 				MCPToolCallFinishCurrent(toolcall_obj, callresp);
 				return;
+			}
+			if (normalizedCall.changes.length) {
+				MCPToolCallPipelineDiagnostic("argument_normalization", "model_arguments_normalized_before_provider_dispatch", { tool_name: callname, tool_call_id: callid, changes: normalizedCall.changes, provider_call_made: false });
+				void context_management_record_task_event("tool_call_arguments_normalized", { name: callname, arguments: callargs, tool_call_id: callid }, { tool_name: callname, tool_call_id: callid, normalization_changes: normalizedCall.changes }).catch(error => console.error("[ACM] Normalized tool arguments could not be recorded:", error));
 			}
 		}
 		if(call_allowed)
@@ -16998,7 +17400,8 @@ function MCPToolCatalogStatus() {
 						error: "The provider rejected the arguments. The operation was not replayed.",
 						details: message, tool_name: callname, argument_schema: MCPToolCatalogGetToolInputSchema(route.tool), executed: false,
 						execution: { status: "not_executed", provider_call_made: true, provider_result_received: true },
-						reason: { code: "provider_rejected_argument_schema", explanation: "The provider returned an explicit argument-validation rejection. The function name remains valid; the argument object does not satisfy the provider's current contract.", retry_decision: "retry_same_tool_with_corrected_arguments", retry_after_ms: 0, next_action: "invoke_same_tool_with_corrected_arguments", target_tool: callname, argument_strategy: "Correct the provider-reported fields using argument_schema. Preserve valid values; do not repeat catalog discovery or change the tool name unless the refreshed schema says it changed.", reuse_original_arguments_unchanged: false, details: message }
+						reason: { code: "provider_rejected_argument_schema", explanation: "The provider returned an explicit argument-validation rejection. The function name remains valid; the argument object does not satisfy the provider's current contract.", retry_decision: "retry_same_tool_with_adapted_arguments", retry_after_ms: 0, next_action: "adapt_arguments_then_invoke_same_tool", target_tool: callname, argument_strategy: "Treat the provider error and current schema as evidence that the tool contract may have drifted. Preserve valid values, normalize obvious aliases and types, derive descriptive fields from the original request and preceding tool results, and omit unsupported optional fields. Do not invent credentials, approvals, identifiers, URLs, or evidence references. Do not ask the user for values already available in context. Never replay unchanged arguments after a provider rejection.", reuse_original_arguments_unchanged: false, details: message },
+					instruction: "The provider rejected this argument object; it was not accepted as a successful operation. Adapt the arguments using the actual schema, rejection details, original user request, and prior results, then invoke the same tool again with a corrected new call. Ask the user only if a required value is genuinely unavailable and cannot be derived."
 					});
 				} else if (MCPToolCatalogClassifyProviderError(message) === "provider_unavailable") {
 					callresp.content = JSON.stringify({ ok: false, status: "provider_unavailable", error: "The MCP provider is unavailable or the connection failed. Lite did not automatically replay the operation.", error_class: "provider_unavailable", details: message, tool_name: callname, retryable: true, executed: null, execution: { status: "unknown", provider_call_made: "attempted", provider_result_received: false, side_effect_status: "unknown" }, reason: { code: "provider_connection_or_transport_failure", explanation: "The request may have failed before reaching the provider, or the provider may have completed it while the response was lost. The execution outcome is therefore unknown; blindly retrying a non-idempotent write could duplicate a side effect.", retry_decision: "conditional_retry_after_status_or_idempotency_check", retry_after_ms: null, next_action: "check_provider_or_operation_status_before_retry", target_tool: callname, retry_conditions: ["For read-only or explicitly idempotent operations, retry the same tool with the same arguments after the provider is healthy.", "For writes or other side-effecting operations, first query operation state or use the same provider-supported idempotency key.", "Do not create a new identifier or change arguments merely to force a retry."], reuse_original_arguments_unchanged: "only_after_confirming_safe_or_idempotent" } });
@@ -25475,6 +25878,8 @@ function MCPToolCatalogStatus() {
 		document.getElementById("context_management_reserve_percent").value = localsettings.context_management_reserve_percent || 20;
 		document.getElementById("context_management_show_summary").checked = localsettings.context_management_show_summary !== false;
 		document.getElementById("context_management_summary_detail").value = ["brief", "standard", "detailed"].includes(String(localsettings.context_management_summary_detail || "standard")) ? String(localsettings.context_management_summary_detail || "standard") : "standard";
+		const autonomousRepeatThreshold = document.getElementById("autonomous_continuation_repeat_threshold");
+		if (autonomousRepeatThreshold) { const configured = Number(localsettings.autonomous_continuation_repeat_threshold); autonomousRepeatThreshold.value = String(Number.isInteger(configured) ? configured : 1); }
 		const focusMode = document.getElementById("context_focus_mode");
 		const focusThreshold = document.getElementById("context_focus_activation_threshold");
 		if (focusMode) focusMode.value = ["disabled", "automatic", "always"].includes(String(localsettings.context_focus_mode || "disabled")) ? String(localsettings.context_focus_mode || "disabled") : "disabled";
@@ -26488,6 +26893,10 @@ function MCPToolCatalogStatus() {
 		localsettings.context_management_reserve_percent = cmReserve;
 		localsettings.context_management_show_summary = document.getElementById("context_management_show_summary").checked ? true : false;
 		localsettings.context_management_summary_detail = ["brief", "standard", "detailed"].includes(document.getElementById("context_management_summary_detail").value) ? document.getElementById("context_management_summary_detail").value : "standard";
+		const autonomousRepeatThresholdRaw = document.getElementById("autonomous_continuation_repeat_threshold").value;
+		const autonomousRepeatThreshold = String(autonomousRepeatThresholdRaw || "").trim() === "" ? 1 : Number(autonomousRepeatThresholdRaw);
+		if (!Number.isInteger(autonomousRepeatThreshold)) { msgbox("Autonomous continuation repeat threshold must be a whole number. Use 0 or a negative value for unlimited retries.", "Invalid Settings"); return; }
+		localsettings.autonomous_continuation_repeat_threshold = autonomousRepeatThreshold;
 		const focusModeRaw = document.getElementById("context_focus_mode").value;
 		const focusThreshold = parseInt(document.getElementById("context_focus_activation_threshold").value, 10);
 		if (!["disabled", "automatic", "always"].includes(focusModeRaw) || !Number.isInteger(focusThreshold) || focusThreshold < 50 || focusThreshold > 90) {
@@ -33494,7 +33903,11 @@ function MCPToolCatalogStatus() {
 			gametext_arr.push(gentxt); //delete last message if retry is hit, since response was added
 			const responseHasToolCalls = context_management_has_tool_calls(last_response_obj) ||
 				(Array.isArray(synchro_polled_resptoolcalls) && synchro_polled_resptoolcalls.length > 0) || last_stop_reason === "tool_calls";
-			void context_management_record_task_event("assistant_response", gentxt, { turn_complete: !responseHasToolCalls }).catch(error => console.error("[ACM] Assistant result capture failed:", error));
+			const taskEvent = context_management_record_task_event("assistant_response", gentxt, { turn_complete: !responseHasToolCalls });
+			void taskEvent.catch(error => console.error("[ACM] Assistant result capture failed:", error));
+			if (!responseHasToolCalls) {
+				void taskEvent.then(() => context_management_schedule_autonomous_continuation(gentxt)).catch(error => console.error("[ACM] Autonomous continuation scheduling failed:", error));
+			}
 			retry_preserve_last = false;
 		}
 		if(localsettings.beep_notify_mode==1 || localsettings.beep_notify_mode==3)
@@ -42460,6 +42873,10 @@ function MCPToolCatalogStatus() {
 				<option value="standard">Standard</option>
 				<option value="detailed">Detailed</option>
 			</select>
+		</div>
+		<div class="settinglabel">
+			<div class="justifyleft">Identical autonomous final responses before pausing <span class="helpicon">?<span class="helptext">If the model repeats the same final response without an intervening tool call, ACM can pause the run rather than loop indefinitely. Default: 1 repeat. Enter any whole number; 0 or a negative value disables this guard and allows unlimited continuation attempts.</span></span></div>
+			<input title="Autonomous Continuation Repeat Threshold" type="number" id="autonomous_continuation_repeat_threshold" class="form-control push-right" step="1" style="max-width:110px">
 		</div>
 		<h3>Context Focus</h3>
 		<div class="settinglabel">
